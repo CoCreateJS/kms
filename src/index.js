@@ -10,6 +10,7 @@ const instances = new WeakMap();
 const KEY_ARRAY = 'keys';
 
 const error = message => new Error(`[CoCreateKMS] ${message}`);
+// Key handles remain stable because encrypted data authenticates them as part of its metadata.
 const asId = value => {
     const id = value?.toString?.() ?? value;
     if (typeof id !== 'string' || !/^[a-f\d]{24}$/i.test(id)) throw error('A valid ObjectId is required.');
@@ -38,9 +39,9 @@ function tenantContext(input, server) {
     const organization_id = input.organization_id ?? scopedOrganization;
     const host = input.host ?? scopedHost;
     if (!organization_id || !host) throw error('organization_id and host are required for every managed key operation.');
-    asId(organization_id);
+    if (typeof organization_id !== 'string') throw error('organization_id must be a string.');
     if (typeof host !== 'string' || !host.trim()) throw error('host must be a non-empty hostname.');
-    return { organization_id: asId(organization_id), host: host.toLowerCase(), scopes };
+    return { organization_id, host: host.toLowerCase(), scopes };
 }
 
 function scopeKey(input, server) {
@@ -124,9 +125,9 @@ export function init(server) {
     let closed = false;
 
     async function crud(input, method, fields = {}) {
-        if (typeof server.crud?.send !== 'function') throw error('server.crud.send is required for managed key operations.');
+        if (typeof server.db?.execute !== 'function') throw error('server.db.execute is required for managed key operations.');
         const { organization_id, host } = tenantContext(input, server);
-        const response = await server.crud.send({
+        const response = await server.db.execute({
             method,
             organization_id,
             host,
@@ -141,13 +142,16 @@ export function init(server) {
     }
 
     async function createKey(key, input = {}) {
-        return crud(input, 'object.create', { object: structuredClone(key) });
+        const result = await crud(input, 'object.create', { object: structuredClone(key) });
+        if (result?.object?.[0]?.uuid) key.uuid = result.object[0].uuid;
+        return result;
     }
 
     async function saveKey(key, input = {}) {
+        const { root, parent, ...object } = structuredClone(key);
         const response = await crud(input, 'object.update', {
-            upsert: true,
-            object: structuredClone(key)
+            upsert: !object.uuid,
+            object
         });
         return response;
     }
@@ -204,9 +208,8 @@ export function init(server) {
         const id = asId(key?._id);
         if (key.type !== TYPE) throw error(`Only type "${TYPE}" documents can be cached.`);
         const context = tenantContext({ scopes, organization_id, host }, server);
-        if (key.organization_id && context.organization_id && asId(key.organization_id) !== asId(context.organization_id))
+        if (key.organization_id && context.organization_id && key.organization_id !== context.organization_id)
             throw error('The key organization does not match the requested cache scope.');
-        context.organization_id ??= key.organization_id ? asId(key.organization_id) : undefined;
         const record = normalizeKey(key, context);
         keys.set(id, record);
         keyScopes.set(id, scopeKey(context, server));

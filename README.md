@@ -97,7 +97,27 @@ const plaintext = await KMS.aes.decrypt(envelope, key, {
 
 `plaintext` is a `Uint8Array`. The portable AES-GCM envelope is `{ algorithm, iv, ciphertext, tag }`, which is distinct from the managed API’s `{ data, metadata }` result. Encryption creates a random 96-bit nonce internally and rejects a caller-supplied nonce. Use the same additional authenticated data (`aad`) when decrypting. Random nonce collisions remain probabilistically possible; deployments should set key-usage and rotation limits appropriate for AES-GCM.
 
-The portable namespaces are `crypto`, `aes`, `sha256`, `ed25519`, `rsa.pss`, `encoding`, `jws`, `jwt`, and `jwk`. Supported algorithms are AES-128/256-GCM, SHA-256/384/512, HMAC, Ed25519, RSA-PSS/SHA-256, and JOSE HS256, PS256, and EdDSA. HS256 requires a key of at least 32 bytes. JWS verification requires an explicit expected algorithm and a trusted verification key.
+The portable namespaces are `crypto`, `aes`, `hkdf`, `wrapping`, `envelope`, `sha256`, `ed25519`, `rsa.pss`, `encoding`, `jws`, `jwt`, and `jwk`. Supported algorithms are AES-128/256-GCM, HKDF-SHA-256/384/512, SHA-256/384/512, HMAC, Ed25519, RSA-PSS/SHA-256, and JOSE HS256, PS256, and EdDSA. AES operations accept raw key bytes or compatible native `CryptoKey` objects. HS256 requires a key of at least 32 bytes. JWS verification requires an explicit expected algorithm and a trusted verification key.
+
+Portable key derivation and envelope encryption compose without KMS-managed storage:
+
+```js
+const wrappingKey = await KMS.hkdf.deriveKey(masterSecret, {
+  salt: tenantSalt,
+  info: "cocreate:example:data-wrap:v1",
+  algorithm: "aes-256-gcm",
+  extractable: false,
+  usages: ["encrypt", "decrypt"]
+});
+const sealed = await KMS.envelope.encrypt("private data", wrappingKey, {
+  aad: "record:123"
+});
+const plaintext = await KMS.envelope.decrypt(sealed, wrappingKey, {
+  aad: "record:123"
+});
+```
+
+`KMS.wrapping` encrypts raw key bytes into an authenticated AES-GCM envelope. Non-extractable `CryptoKey` values cannot be exported into this wrapping format. The portable envelope helper returns cryptographic values only; the caller supplies persistence and any application-specific metadata binding. See the [cryptography specification](specifications/cryptography.md) for exact formats and boundaries.
 
 JWT verification supports issuer, audience, subject, clock tolerance, and an optional required-expiration policy:
 
@@ -120,10 +140,87 @@ const claims = await KMS.jwt.verify(token, pair.publicKey, {
 
 Without `requireExp: true`, JWT verification validates `exp` when present but does not require the claim. Applications should select an expiration policy that fits their use case.
 
-The package root resolves to a Node entry on Node and a browser entry in browser-aware bundlers. Explicit `@cocreate/kms/server`, `@cocreate/kms/browser`, and `@cocreate/kms/portable` imports are available. Browser use requires Web Crypto in a secure context; Node requires version 20 or newer.
+The package root resolves to a Node entry on Node and a browser entry in browser-aware bundlers. Explicit `@cocreate/kms/server`, `@cocreate/kms/client`, `@cocreate/kms/browser`, `@cocreate/kms/core`, and compatibility `@cocreate/kms/portable` imports are available. Browser use requires Web Crypto in a secure context; Node requires version 20 or newer.
+
+### Browser WebAuthn ceremonies
+
+The browser entry also exposes `webauthn` and `createWebAuthn`. These helpers accept relying-party options from the application/server, call the browser's WebAuthn API, and return a server-serializable credential response separately from PRF output:
+
+```js
+import { webauthn } from "@cocreate/kms/browser";
+
+const { credential, prf } = await webauthn.authenticate({
+  publicKey: optionsFromServer,
+  prf: { eval: { first: purposeSalt } },
+  requirePRF: true
+});
+// Send credential for server verification; retain prf.first in the client.
+```
+
+The helpers force `userVerification: "required"`. PRF output is returned separately and omitted from serialized credential JSON so it is not accidentally included in the assertion sent to the server. Registration reports whether PRF is enabled; an authenticator may require a later assertion before it returns a PRF result. These client helpers do not issue challenges or verify credentials; those relying-party operations remain server responsibilities.
+
+### Server WebAuthn verification
+
+The Node entry exports `createWebAuthnServer()`. It delegates registration and assertion parsing and verification to `@simplewebauthn/server`, while KMS requires the host to supply RP configuration and an atomic challenge store:
+
+```js
+import { createWebAuthnServer } from "@cocreate/kms/server";
+
+const webauthn = createWebAuthnServer({
+  resolveRP: async ({ organization_id, host }) => ({
+    rpID: "example.com",
+    rpName: "Example",
+    expectedOrigin: `https://${host}`
+  }),
+  challengeStore // issue() stores; consume() atomically claims one unexpired challenge
+});
+```
+
+`registrationOptions()` / `authenticationOptions()` create and store tenant-scoped, expiring challenges. `verifyRegistration()` / `verifyAuthentication()` consume the exact challenge before verifying it. The adapter must use shared storage and atomic one-time consumption in multi-worker deployments. KMS does not persist credentials or challenges: the application stores verified registration material and updates the stored authenticator counter returned by successful authentication. See the [API specification](specifications/api.md) for the adapter contract.
+
+For online acquisition of a client-owned key wrapper, `createClientKeyAccessServer()` composes that verifier with credential, key-record, and authorization adapters. Its options method returns the one credential's current-version PRF input with a challenge purpose bound to the key, user, and credential. Its acquire method verifies the matching assertion, advances the stored credential counter with compare-and-set, then returns only that credential's wrappers across non-revoked versions. The wrappers contain no plaintext key or PRF output:
+
+```js
+import { encoding } from "@cocreate/kms/browser";
+
+const { publicKey, prfInput } = await keyAccess.authenticationOptions({ ...trustedUser, keyId, credentialID });
+const { credential, prf } = await webauthn.authenticate({
+  publicKey,
+  prf: { eval: { first: encoding.base64urlDecode(prfInput) } },
+  requirePRF: true
+});
+const wrapped = await keyAccess.acquire({
+  ...trustedUser, keyId, credentialID, challenge: publicKey.challenge, response: credential
+});
+await keyStore.set(wrapped.id, wrapped);
+await clientKeys.unlock({ id: wrapped.id, credentialID, prfOutput: prf.first });
+```
+
+The `trustedUser` values must come from the server's authenticated request context. Once the client receives and stores a wrapper, it can unlock offline; server revocation cannot erase wrappers or plaintext keys already held by a client.
+
+### Credential-protected client keys
+
+`createClientKeyManager()` composes the WebAuthn PRF result with portable HKDF and wrapping primitives. It takes an optional caller-owned storage adapter and never opens a database itself:
+
+```js
+import { createClientKeyManager, webauthn } from "@cocreate/kms/browser";
+
+const clientKeys = createClientKeyManager({ storage: keyStore }); // get/set; create and compareAndSet enable atomic updates
+const prfInput = clientKeys.createPRFInput(); // persist this with the protected key record
+const { credential, prf } = await webauthn.authenticate({
+  publicKey: optionsFromServer,
+  prf: { eval: { first: prfInput } },
+  requirePRF: true
+});
+await clientKeys.createProtected({ id: "document-key", credentialID: credential.id, prfInput, prfOutput: prf.first });
+```
+
+To unlock later, read the saved PRF input with `getPRFInput({ id, credentialID })`, evaluate it during a WebAuthn assertion, then call `unlock()` with its local PRF result. The manager also provides `rotate`, `setVersionExpiration`, `retireVersion`, `revokeVersion`, `authorizeCredential`, `revokeCredential`, `createMemory`, `encrypt`, `decrypt`, `lock`, and `close`. Each encrypted value records the exact key version it uses; rotation keeps earlier versions available for decryption until their optional decrypt deadline or immediate revocation. `encryptUntil` can stop new encryption while preserving a decryption grace period; retired versions require the grace deadline to pass. Rotation and lifecycle changes require atomic storage `compareAndSet`. Protected records contain wrapped key bytes, per-credential PRF inputs, and wrapping salts; records remain in the application's chosen storage. Access has separate absolute and inactivity limits and is checked on each cryptographic operation. See the [API specification](specifications/api.md) for method contracts and limits.
+
+For offline unlock, use `webauthn.deriveLocalPRF({ rpID, credentialID, prfInput })`. It generates a random local challenge, requires user verification, and returns only PRF output; the assertion is not exposed or sent to a server. This mode proves possession of the local credential for key unwrapping, not a server-verified login.
 
 ## Scope and compatibility
 
-The portable API does not implement OAuth, access-token issuance or rotation, PKCE, JWE, ES256, or certificate validation. The Node `kms` namespace carries the existing CoCreate server helper contracts, while the portable API is a smaller Web Crypto surface. Neither API migrates previously stored ciphertext or signatures. Review the [cryptography specification](specifications/cryptography.md) before integrating persisted formats or choosing key-retention policies.
+The portable API does not implement OAuth, access-token issuance or rotation, PKCE, JWE, ES256, or certificate validation. The Node `kms` namespace carries the existing CoCreate server helper contracts, while the portable API is a smaller Web Crypto surface. The client key manager reads its legacy single-version records and envelopes but does not rewrite existing ciphertext. Review the [cryptography specification](specifications/cryptography.md) before integrating persisted formats or choosing key-retention policies.
 
 See the [KMS specifications](specifications/README.md) for architecture, API, lifecycle, and cryptography contracts.

@@ -49,8 +49,8 @@ test('Node server KMS helper namespace preserves synchronous consumer helpers', 
 test('managed key lifecycle and envelope format remain compatible', async () => {
     const records = new Map();
     const server = {
-        crud: {
-            async send(request) {
+        db: {
+            async execute(request) {
                 if (request.organization_id !== 'aaaaaaaaaaaaaaaaaaaaaaaa' || request.host !== 'kms.example.test')
                     return { error: 'tenant context missing' };
                 if (request.method === 'object.create') {

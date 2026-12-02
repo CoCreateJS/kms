@@ -74,6 +74,46 @@ test('AES and HMAC CryptoKeys can be imported and exported', async () => {
     assert.deepEqual(new Uint8Array(await node.crypto.exportKey(hmacKey, { format: 'raw' })), hmacBytes);
 });
 
+test('AES CryptoKeys interoperate and HKDF derives purpose-bound keys', async () => {
+    const key = await node.aes.generateCryptoKey({ extractable: false });
+    const envelope = await node.aes.encrypt('native key', key, { aad: 'record:1' });
+    assert.equal(new TextDecoder().decode(await browserBackend.aes.decrypt(envelope, key, { aad: 'record:1' })), 'native key');
+    const decryptOnlyKey = await node.crypto.importKey(new Uint8Array(32), {
+        algorithm: 'aes-256-gcm', format: 'raw', usage: 'decrypt'
+    });
+    await assert.rejects(() => node.aes.encrypt('bad usage', decryptOnlyKey));
+
+    const secret = new Uint8Array(32).fill(9);
+    const first = await node.hkdf.deriveBits(secret, { salt: 'tenant', info: 'kms:data:v1' });
+    const same = await browserBackend.hkdf.deriveBits(secret, { salt: 'tenant', info: 'kms:data:v1' });
+    const otherPurpose = await node.hkdf.deriveBits(secret, { salt: 'tenant', info: 'kms:auth:v1' });
+    assert.deepEqual(first, same);
+    assert.notDeepEqual(first, otherPurpose);
+    assert.equal((await node.hkdf.deriveBits(secret, { hash: 'sha512', length: 16 })).length, 2);
+    await assert.rejects(() => node.hkdf.deriveBits(secret, { hash: 'sha256', length: 8161 }), /HKDF length must be/);
+
+    const derivedKey = await node.hkdf.deriveKey(secret, {
+        salt: 'tenant', info: 'kms:data:v1', extractable: false
+    });
+    assert.equal(derivedKey.extractable, false);
+});
+
+test('portable key wrapping and envelope encryption authenticate context', async () => {
+    const wrappingKey = await node.aes.generateCryptoKey({ extractable: false });
+    const keyBytes = new Uint8Array(32).fill(3);
+    const wrapped = await node.wrapping.wrap(keyBytes, wrappingKey, { aad: 'key:1' });
+    assert.deepEqual(await browserBackend.wrapping.unwrap(wrapped, wrappingKey, { aad: 'key:1' }), keyBytes);
+    await assert.rejects(() => node.wrapping.unwrap(wrapped, wrappingKey, { aad: 'key:2' }));
+
+    const sealed = await node.envelope.encrypt('application data', wrappingKey, { aad: 'record:9' });
+    assert.equal(new TextDecoder().decode(await browserBackend.envelope.decrypt(sealed, wrappingKey, { aad: 'record:9' })), 'application data');
+    await assert.rejects(() => node.envelope.decrypt(sealed, wrappingKey, { aad: 'record:10' }));
+    await assert.rejects(() => node.envelope.decrypt({ ...sealed, algorithm: 'aes-128-gcm' }, wrappingKey), /Envelope algorithms do not match/);
+    const dataKey = await node.wrapping.unwrap(sealed.wrappedKey, wrappingKey, { aad: 'record:9', format: 'cryptoKey' });
+    assert.equal(dataKey.algorithm.name, 'AES-GCM');
+    assert.equal(dataKey.extractable, false);
+});
+
 test('encoding roundtrips and rejects malformed or noncanonical input', () => {
     const encoded = node.encoding.base64urlEncode('hello');
     assert.equal(new TextDecoder().decode(browserBackend.encoding.base64urlDecode(encoded)), 'hello');

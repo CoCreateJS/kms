@@ -25,8 +25,10 @@
       "node": "./src/server.js",
       "default": "./src/browser.js"
     },
+    "./client": "./src/client/index.js",
     "./browser": "./src/browser.js",
     "./server": "./src/server.js",
+    "./core": "./src/core/index.js",
     "./portable": "./src/portable/index.js"
   },
   "files": [
@@ -51,5 +53,8 @@
   "homepage": "https://CoCreateJS.com/docs/kms",
   "scripts": {
     "test": "node --test"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^13.3.3"
   }
 }
