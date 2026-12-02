@@ -142,14 +142,14 @@ export function init(server) {
     }
 
     async function createKey(key, input = {}) {
-        const result = await crud(input, 'object.create', { object: structuredClone(key) });
+        const result = await crud(input, 'db.object.create', { object: structuredClone(key) });
         if (result?.object?.[0]?.uuid) key.uuid = result.object[0].uuid;
         return result;
     }
 
     async function saveKey(key, input = {}) {
         const { root, parent, ...object } = structuredClone(key);
-        const response = await crud(input, 'object.update', {
+        const response = await crud(input, 'db.object.update', {
             upsert: !object.uuid,
             object
         });
@@ -157,7 +157,7 @@ export function init(server) {
     }
 
     async function findKeys(input, query) {
-        const response = await crud(input, 'object.read', {
+        const response = await crud(input, 'db.object.read', {
             filter: { query, limit: 0 }
         });
         return Array.isArray(response?.object) ? response.object : [];

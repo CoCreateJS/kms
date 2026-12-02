@@ -42,7 +42,7 @@ Version 2 records contain `{ format: 2, id, algorithm, currentVersion, revision,
 
 ## CRUD contract
 
-Managed records are stored in `database: "app"`, `array: "keys"`, with `type: "cryptographic"`. KMS uses `object.read` for exact versions and lineages, `object.create` for newly generated versions, and `object.update` for lifecycle changes. Each envelope carries the request's `organization_id` and `host`.
+Managed records are stored in `database: "app"`, `array: "keys"`, with `type: "cryptographic"`. KMS uses `db.object.read` for exact versions and lineages, `db.object.create` for newly generated versions, and `db.object.update` for lifecycle changes. Each envelope carries the request's `organization_id` and `host`.
 
 KMS treats a CRUD response containing `error` or `success: false` as failure. A response without either is success; KMS does not wait for CRUD's subsequent distribution or persistence work. CRUD-generated `created` and `updated` metadata is left to CRUD.
 

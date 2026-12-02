@@ -53,15 +53,15 @@ test('managed key lifecycle and envelope format remain compatible', async () => 
             async execute(request) {
                 if (request.organization_id !== 'aaaaaaaaaaaaaaaaaaaaaaaa' || request.host !== 'kms.example.test')
                     return { error: 'tenant context missing' };
-                if (request.method === 'object.create') {
+                if (request.method === 'db.object.create') {
                     records.set(request.object._id, structuredClone(request.object));
                     return { object: [request.object] };
                 }
-                if (request.method === 'object.update') {
+                if (request.method === 'db.object.update') {
                     records.set(request.object._id, { ...records.get(request.object._id), ...structuredClone(request.object) });
                     return { object: [records.get(request.object._id)] };
                 }
-                if (request.method === 'object.read') {
+                if (request.method === 'db.object.read') {
                     const found = [...records.values()].filter(record =>
                         Object.entries(request.filter.query).every(([key, value]) => record[key] === value));
                     return { object: structuredClone(found) };
