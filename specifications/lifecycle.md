@@ -4,7 +4,7 @@
 
 KMS manages `activates.on`, `expires.on`, `revoked.on` / `.by`, and `deleted.on` / `.by`. It does not generate or manage database-owned `created` and `updated` metadata. CRUD manages those fields.
 
-`setExpiration({ organization_id, host, _id, on })` changes `expires.on`; `on: null` clears expiration. Expiration affects use of that key version but does not delete its record or material.
+`setExpiration({ organizationId, host, _id, on })` changes `expires.on`; `on: null` clears expiration. Expiration affects use of that key version but does not delete its record or material.
 
 By default, encryption requires an active, non-expired, non-revoked, non-deleted version whose activation time has arrived and whose optional verification succeeded. Decryption resolves the exact referenced version; expired or revoked versions require `allowExpired: true` / `allowRevoked: true`. Deleted and destroyed versions cannot decrypt.
 

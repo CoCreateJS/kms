@@ -14,9 +14,9 @@ The server object supplies tools such as `server.crud` and authorization. It is 
 
 ## Tenant context
 
-The HTTP/Cluster layer resolves the request hostname to an organization and passes trusted `organization_id` and `host` values to KMS. Every managed operation requires both values, either at the top level or within the accepted `scopes` context. KMS does not resolve hostnames, infer an organization from server-wide defaults, or select a tenant at initialization.
+The HTTP/Cluster layer resolves the request hostname to an organization and passes trusted `organizationId` and `host` values to KMS. Every managed operation requires both values, either at the top level or within the accepted `scopes` context. KMS does not resolve hostnames, infer an organization from server-wide defaults, or select a tenant at initialization.
 
-Every CRUD envelope includes the operation's `organization_id` and `host`. Key cache entries are isolated by that same pair, so a key cached for one tenant cannot satisfy a request for another tenant. Callers must only pass trusted tenant context established by the host application.
+Every CRUD envelope includes the operation's `organizationId` and `host`. Key cache entries are isolated by that same pair, so a key cached for one tenant cannot satisfy a request for another tenant. Callers must only pass trusted tenant context established by the host application.
 
 ## Data operations
 

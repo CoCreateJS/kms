@@ -4,10 +4,10 @@ import { webcrypto } from 'node:crypto';
 import { createClientKeyAccessServer } from '../src/server/client-key-access.js';
 import { createClientKeyManager } from '../src/client/key-manager.js';
 
-const context = { organization_id: 'org-a', host: 'app.example.test', user_id: 'user-a' };
+const context = { organizationId: 'org-a', host: 'app.example.test', userId: 'user-a' };
 const baseRecord = {
     id: 'local-key-1', format: 1, algorithm: 'AES-256-GCM', createdAt: '2026-01-01T00:00:00.000Z',
-    organization_id: 'org-a', host: 'app.example.test', keyMaterial: 'must-not-leave-server',
+    organizationId: 'org-a', host: 'app.example.test', keyMaterial: 'must-not-leave-server',
     wrappings: [
         { credentialID: 'cred-a', prfInput: 'input-a', salt: 'salt-a', envelope: { algorithm: 'aes-256-gcm', iv: 'iv-a', ciphertext: 'wrapper-a', tag: 'tag-a' }, secretField: 'omit' },
         { credentialID: 'cred-b', prfInput: 'input-b', salt: 'salt-b', envelope: { algorithm: 'aes-256-gcm', iv: 'iv-b', ciphertext: 'wrapper-b', tag: 'tag-b' } }
@@ -31,7 +31,7 @@ function makeServer({ counterUpdated = true, allowed = true } = {}) {
             get: async input => {
                 calls.push(['credential.get', input]);
                 return {
-                    id: 'cred-a', user_id: 'user-a', organization_id: 'org-a', host: 'app.example.test',
+                    id: 'cred-a', userId: 'user-a', organizationId: 'org-a', host: 'app.example.test',
                     publicKey: new Uint8Array([1, 2]), counter: 4, transports: ['internal']
                 };
             },
@@ -64,7 +64,7 @@ test('authorized acquisition verifies a scoped assertion and returns only the ma
     assert.equal(calls[2][1].credential.counter, 4);
     assert.equal(calls[3][1].nextCounter, 5);
     assert.deepEqual(calls[2][1].challengeContext, {
-        action: 'kms.clientKey.acquire', keyId: 'local-key-1', credentialID: 'cred-a', user_id: 'user-a'
+        action: 'kms.clientKey.acquire', keyId: 'local-key-1', credentialID: 'cred-a', userId: 'user-a'
     });
 });
 
@@ -75,7 +75,7 @@ test('key acquisition options expose only the credential PRF input and bind the 
     assert.equal(result.publicKey.challenge, 'challenge-a');
     assert.deepEqual(result.publicKey.allowCredentials, [{ id: 'cred-a', transports: ['internal'] }]);
     assert.deepEqual(calls.at(-1)[2].challengeContext, {
-        action: 'kms.clientKey.acquire', keyId: 'local-key-1', credentialID: 'cred-a', user_id: 'user-a'
+        action: 'kms.clientKey.acquire', keyId: 'local-key-1', credentialID: 'cred-a', userId: 'user-a'
     });
     assert.equal(Object.hasOwn(result, 'record'), false);
 });
@@ -103,7 +103,7 @@ test('acquisition rejects a credential from another user or tenant', async () =>
     const invalidServer = createClientKeyAccessServer({
         webauthn: { verifyAuthentication: async () => { throw new Error('must not verify'); } },
         credentials: {
-            get: async () => ({ id: 'cred-a', user_id: 'other-user', organization_id: 'org-a', host: 'app.example.test', publicKey: new Uint8Array(), counter: 0 }),
+            get: async () => ({ id: 'cred-a', userId: 'other-user', organizationId: 'org-a', host: 'app.example.test', publicKey: new Uint8Array(), counter: 0 }),
             compareAndSetCounter: async () => true
         },
         keys: { get: async () => baseRecord },
@@ -150,12 +150,12 @@ test('acquired wrapper unlocks the same client-owned key without sending plainte
         webauthn: { verifyAuthentication: async () => ({ credentialID: 'cred-a', newCounter: 1, userVerified: true }) },
         credentials: {
             get: async () => ({
-                id: 'cred-a', user_id: context.user_id, organization_id: context.organization_id,
+                id: 'cred-a', userId: context.userId, organizationId: context.organizationId,
                 host: context.host, publicKey: new Uint8Array([1]), counter: 0
             }),
             compareAndSetCounter: async () => true
         },
-        keys: { get: async input => { keyReadContext = input; return { ...persisted, organization_id: input.organization_id, host: input.host }; } },
+        keys: { get: async input => { keyReadContext = input; return { ...persisted, organizationId: input.organizationId, host: input.host }; } },
         authorize: async () => {}
     });
     const wrapped = await access.acquire({

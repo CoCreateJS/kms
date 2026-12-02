@@ -51,7 +51,7 @@ test('managed key lifecycle and envelope format remain compatible', async () => 
     const server = {
         db: {
             async execute(request) {
-                if (request.organization_id !== 'aaaaaaaaaaaaaaaaaaaaaaaa' || request.host !== 'kms.example.test')
+                if (request.organizationId !== 'aaaaaaaaaaaaaaaaaaaaaaaa' || request.host !== 'kms.example.test')
                     return { error: 'tenant context missing' };
                 if (request.method === 'db.object.create') {
                     records.set(request.object._id, structuredClone(request.object));
@@ -71,7 +71,7 @@ test('managed key lifecycle and envelope format remain compatible', async () => 
         }
     };
     const kms = KMS.init(server);
-    const tenant = { organization_id: 'aaaaaaaaaaaaaaaaaaaaaaaa', host: 'kms.example.test' };
+    const tenant = { organizationId: 'aaaaaaaaaaaaaaaaaaaaaaaa', host: 'kms.example.test' };
 
     try {
         const key = await kms.generate({ ...tenant, name: 'compatibility check' });

@@ -24,20 +24,20 @@ Pass the trusted tenant context resolved for the request. The same KMS service i
 
 ```js
 const key = await server.kms.generate({
-  organization_id,
+  organizationId,
   host,
   name: "Application data"
 });
 
 const encrypted = await server.kms.encrypt({
-  organization_id,
+  organizationId,
   host,
   _id: key._id,
   data: { message: "private" }
 });
 
 const result = await server.kms.decrypt({
-  organization_id,
+  organizationId,
   host,
   data: encrypted.data,
   metadata: encrypted.metadata
@@ -62,7 +62,7 @@ KMS returns public key metadata without exposing key material. Encrypted values 
 
 Managed encryption uses AES-256-GCM envelope encryption. Key versions use unique identifiers and retain historical versions for decryption unless their lifecycle state prevents access. Rotation does not re-encrypt existing application data.
 
-Managed key records are read and written through `server.crud.send()` in the `app` database's `keys` array, using `type: "cryptographic"`. Each request includes its `organization_id` and `host`. CRUD owns its in-memory data path, peer distribution, retries, and configured persistence. KMS treats a CRUD response without `error` (and without `success: false`) as success and does not wait for later persistence work. CRUD also owns `created` and `updated` metadata; KMS owns key-specific lifecycle fields.
+Managed key records are read and written through `server.crud.send()` in the `app` database's `keys` array, using `type: "cryptographic"`. Each request includes its `organizationId` and `host`. CRUD owns its in-memory data path, peer distribution, retries, and configured persistence. KMS treats a CRUD response without `error` (and without `success: false`) as success and does not wait for later persistence work. CRUD also owns `created` and `updated` metadata; KMS owns key-specific lifecycle fields.
 
 The server context supplies tools such as CRUD and authorization. KMS does not resolve hostnames or infer a tenant from server-wide state. The HTTP/Cluster layer resolves hostname to organization before dispatch and supplies that tenant context to each managed KMS call.
 
@@ -167,7 +167,7 @@ The Node entry exports `createWebAuthnServer()`. It delegates registration and a
 import { createWebAuthnServer } from "@cocreate/kms/server";
 
 const webauthn = createWebAuthnServer({
-  resolveRP: async ({ organization_id, host }) => ({
+  resolveRP: async ({ organizationId, host }) => ({
     rpID: "example.com",
     rpName: "Example",
     expectedOrigin: `https://${host}`

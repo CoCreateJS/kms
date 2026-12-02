@@ -1,14 +1,14 @@
 const fail = message => new Error(`[CoCreateKMS:ClientKeyAccess] ${message}`);
 
 function contextOf(input = {}) {
-    if (typeof input.organization_id !== 'string' || !input.organization_id ||
+    if (typeof input.organizationId !== 'string' || !input.organizationId ||
         typeof input.host !== 'string' || !input.host.trim() ||
-        typeof input.user_id !== 'string' || !input.user_id)
-        throw fail('Trusted organization_id, host, and user_id are required.');
+        typeof input.userId !== 'string' || !input.userId)
+        throw fail('Trusted organizationId, host, and userId are required.');
     return {
-        organization_id: input.organization_id,
+        organizationId: input.organizationId,
         host: input.host.toLowerCase(),
-        user_id: input.user_id
+        userId: input.userId
     };
 }
 function safeEnvelope(envelope) {
@@ -31,8 +31,8 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
         const credential = await credentials.get({ credentialID, ...context });
         const revoked = credential?.revoked === true || !!credential?.revoked?.on;
         const deleted = credential?.deleted === true || !!credential?.deleted?.on;
-        if (!credential || credential.id !== credentialID || credential.user_id !== context.user_id ||
-            credential.organization_id !== context.organization_id || credential.host?.toLowerCase() !== context.host ||
+        if (!credential || credential.id !== credentialID || credential.userId !== context.userId ||
+            credential.organizationId !== context.organizationId || credential.host?.toLowerCase() !== context.host ||
             revoked || deleted)
             throw fail('The credential is missing, inactive, or outside the authenticated user and tenant.');
         return credential;
@@ -42,7 +42,7 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
         const stored = await keys.get({ keyId, ...context });
         if (!stored || stored.id !== keyId || stored.algorithm !== 'AES-256-GCM')
             throw fail('No supported client key record exists for this tenant.');
-        if (stored.organization_id !== undefined && stored.organization_id !== context.organization_id)
+        if (stored.organizationId !== undefined && stored.organizationId !== context.organizationId)
             throw fail('Client key record belongs to another organization.');
         if (stored.host !== undefined && stored.host.toLowerCase() !== context.host)
             throw fail('Client key record belongs to another host.');
@@ -62,13 +62,13 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
         return { stored, wrapper };
     }
 
-    async function authenticationOptions({ organization_id, host, user_id, keyId, credentialID } = {}) {
-        const context = contextOf({ organization_id, host, user_id });
+    async function authenticationOptions({ organizationId, host, userId, keyId, credentialID } = {}) {
+        const context = contextOf({ organizationId, host, userId });
         if (typeof keyId !== 'string' || !keyId || typeof credentialID !== 'string' || !credentialID)
             throw fail('keyId and credentialID are required.');
         const credential = await authorizedCredential(context, keyId, credentialID);
         const { wrapper } = await keyWrapper(context, keyId, credentialID);
-        const challengeContext = { action: 'kms.clientKey.acquire', keyId, credentialID, user_id: context.user_id };
+        const challengeContext = { action: 'kms.clientKey.acquire', keyId, credentialID, userId: context.userId };
         const publicKey = await webauthn.authenticationOptions(context, {
             allowCredentials: [{ id: credential.id, transports: credential.transports }],
             challengeContext
@@ -76,15 +76,15 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
         return Object.freeze({ publicKey, prfInput: wrapper.prfInput });
     }
 
-    async function acquire({ organization_id, host, user_id, keyId, credentialID, challenge, response } = {}) {
-        const context = contextOf({ organization_id, host, user_id });
+    async function acquire({ organizationId, host, userId, keyId, credentialID, challenge, response } = {}) {
+        const context = contextOf({ organizationId, host, userId });
         if (typeof keyId !== 'string' || !keyId || typeof credentialID !== 'string' || !credentialID)
             throw fail('keyId and credentialID are required.');
         if (typeof challenge !== 'string' || !challenge || !response || typeof response !== 'object')
             throw fail('A challenge and WebAuthn authentication response are required.');
 
         const credential = await authorizedCredential(context, keyId, credentialID);
-        const challengeContext = { action: 'kms.clientKey.acquire', keyId, credentialID, user_id: context.user_id };
+        const challengeContext = { action: 'kms.clientKey.acquire', keyId, credentialID, userId: context.userId };
 
         const verified = await webauthn.verifyAuthentication({
             ...context,

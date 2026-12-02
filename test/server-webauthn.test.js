@@ -6,9 +6,9 @@ function harness() {
     let now = 100_000;
     const entries = new Map();
     const challengeStore = {
-        issue: async entry => entries.set(`${entry.scope.organization_id}:${entry.scope.host}:${entry.ceremony}:${entry.challenge}`, entry),
+        issue: async entry => entries.set(`${entry.scope.organizationId}:${entry.scope.host}:${entry.ceremony}:${entry.challenge}`, entry),
         consume: async ({ ceremony, challenge, scope, now: at }) => {
-            const key = `${scope.organization_id}:${scope.host}:${ceremony}:${challenge}`;
+            const key = `${scope.organizationId}:${scope.host}:${ceremony}:${challenge}`;
             const entry = entries.get(key);
             if (!entry || Date.parse(entry.expiresAt) <= at) return null;
             entries.delete(key);
@@ -24,7 +24,7 @@ function harness() {
     return { server, entries, setNow: value => { now = value; } };
 }
 
-const tenant = { organization_id: 'org-1', host: 'app.example.test' };
+const tenant = { organizationId: 'org-1', host: 'app.example.test' };
 
 test('server WebAuthn options require verification and bind challenges to tenant and RP context', async () => {
     const { server, entries } = harness();
@@ -50,7 +50,7 @@ test('server WebAuthn rejects replayed and cross-tenant ceremony challenges', as
     const { server, entries } = harness();
     const options = await server.authenticationOptions(tenant);
     await assert.rejects(() => server.verifyAuthentication({
-        organization_id: 'other-org', host: tenant.host, challenge: options.challenge,
+        organizationId: 'other-org', host: tenant.host, challenge: options.challenge,
         response: {}, credential: {}
     }), /missing, expired, already used, or belongs to another tenant/);
     assert.equal(entries.size, 1);

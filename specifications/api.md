@@ -1,22 +1,22 @@
 # API and Key Records
 
-All public methods accept one object argument. `init(server)` returns a stable API object for that server context. Every managed operation requires a trusted `organization_id` and `host`, supplied at the top level or in `scopes`.
+All public methods accept one object argument. `init(server)` returns a stable API object for that server context. Every managed operation requires a trusted `organizationId` and `host`, supplied at the top level or in `scopes`.
 
 ## Methods
 
 | Method | Responsibility |
 |---|---|
-| `generate({ organization_id, host, name?, description?, tags?, rotation?, expires? })` | Generate and create version 1 in CRUD, cache its material, and return public metadata. |
-| `encrypt({ organization_id, host, _id, data, context? })` | Resolve the newest eligible version and return ciphertext plus metadata. |
-| `decrypt({ organization_id, host, data, metadata, allowExpired?, allowRevoked? })` | Read the exact referenced version and decrypt. |
-| `get({ organization_id, host, _id })` | Resolve an exact version from the tenant-scoped cache or CRUD. |
-| `set({ organization_id, host, key })` | Add a trusted server-side key record to the tenant-scoped local cache. |
-| `invalidate({ organization_id, host, _id? })` | Remove a key or lineage from this process's cache after an external lifecycle change. |
-| `rotate({ organization_id, host, _id, delay?, verify? })` | Read a lineage, create a new version in CRUD, and preserve historical versions. |
-| `revoke({ organization_id, host, _id, by? })` | Update the version's revocation metadata in CRUD. |
-| `setExpiration({ organization_id, host, _id, on })` | Set or clear expiration in CRUD; pass `on: null` to clear it. |
-| `delete({ organization_id, host, _id, by? })` | Mark the version logically deleted in CRUD. |
-| `destroy({ organization_id, host, _id, confirm, dependenciesCleared })` | Clear local key material and update the record after explicit confirmation. |
+| `generate({ organizationId, host, name?, description?, tags?, rotation?, expires? })` | Generate and create version 1 in CRUD, cache its material, and return public metadata. |
+| `encrypt({ organizationId, host, _id, data, context? })` | Resolve the newest eligible version and return ciphertext plus metadata. |
+| `decrypt({ organizationId, host, data, metadata, allowExpired?, allowRevoked? })` | Read the exact referenced version and decrypt. |
+| `get({ organizationId, host, _id })` | Resolve an exact version from the tenant-scoped cache or CRUD. |
+| `set({ organizationId, host, key })` | Add a trusted server-side key record to the tenant-scoped local cache. |
+| `invalidate({ organizationId, host, _id? })` | Remove a key or lineage from this process's cache after an external lifecycle change. |
+| `rotate({ organizationId, host, _id, delay?, verify? })` | Read a lineage, create a new version in CRUD, and preserve historical versions. |
+| `revoke({ organizationId, host, _id, by? })` | Update the version's revocation metadata in CRUD. |
+| `setExpiration({ organizationId, host, _id, on })` | Set or clear expiration in CRUD; pass `on: null` to clear it. |
+| `delete({ organizationId, host, _id, by? })` | Mark the version logically deleted in CRUD. |
+| `destroy({ organizationId, host, _id, confirm, dependenciesCleared })` | Clear local key material and update the record after explicit confirmation. |
 
 `close()` releases local timers and cached key records. It also clears the singleton registration for that server object so it can be initialized again.
 
@@ -24,9 +24,9 @@ All public methods accept one object argument. `init(server)` returns a stable A
 
 The browser entry exports `createWebAuthn()` and a default `webauthn` instance. `register({ publicKey, prf?, signal? })` and `authenticate({ publicKey, prf?, signal?, requirePRF? })` accept the server-produced WebAuthn options, force user verification to `required`, and return `{ credential, prf }`. `credential` is a JSON-safe registration/assertion payload with all extension outputs omitted. `prf` contains browser-local result bytes and support status; callers must not include these bytes in requests to the server. Registration can report PRF support before any PRF result exists; an authentication ceremony can evaluate it later. `deriveLocalPRF({ rpID, credentialID, prfInput, signal? })` runs a user-verified local assertion with a fresh client-generated challenge and returns only `{ credentialID, prfOutput }`. It is for local unlock and does not provide a server-verified authentication assertion.
 
-The Node entry exports `createWebAuthnServer({ resolveRP, challengeStore, timeout? })`. The RP resolver receives trusted `{ organization_id, host }` context and returns `{ rpID, rpName, expectedOrigin }`. Registration and authentication option methods generate challenges and call `challengeStore.issue({ ceremony, challenge, scope, expiresAt, rpID, expectedOrigin, challengeContext })`. Verification methods call `challengeStore.consume({ ceremony, challenge, scope, challengeContext, now })`. `consume` must atomically claim and remove the exact unexpired challenge and return its stored entry, or return a falsy value. This contract prevents challenge replay, cross-tenant reuse, and cross-purpose reuse across workers when backed by shared storage.
+The Node entry exports `createWebAuthnServer({ resolveRP, challengeStore, timeout? })`. The RP resolver receives trusted `{ organizationId, host }` context and returns `{ rpID, rpName, expectedOrigin }`. Registration and authentication option methods generate challenges and call `challengeStore.issue({ ceremony, challenge, scope, expiresAt, rpID, expectedOrigin, challengeContext })`. Verification methods call `challengeStore.consume({ ceremony, challenge, scope, challengeContext, now })`. `consume` must atomically claim and remove the exact unexpired challenge and return its stored entry, or return a falsy value. This contract prevents challenge replay, cross-tenant reuse, and cross-purpose reuse across workers when backed by shared storage.
 
-`createClientKeyAccessServer({ webauthn, credentials, keys, authorize })` adds server-authorized acquisition for PRF-protected client keys. `authenticationOptions({ organization_id, host, user_id, keyId, credentialID })` checks authorization and association, then returns WebAuthn options plus the public PRF input for the current version. Its challenge is bound to the acquisition action, key, credential, and user. `acquire()` verifies the resulting assertion with that exact purpose context, atomically advances the stored credential counter, and returns only that credential's wrappers for all non-revoked versions. `credentials` must implement scoped `get()` and compare-and-set `compareAndSetCounter()`; `keys.get()` must enforce tenant scope; `authorize()` must throw on denial. KMS does not persist either adapter's records.
+`createClientKeyAccessServer({ webauthn, credentials, keys, authorize })` adds server-authorized acquisition for PRF-protected client keys. `authenticationOptions({ organizationId, host, userId, keyId, credentialID })` checks authorization and association, then returns WebAuthn options plus the public PRF input for the current version. Its challenge is bound to the acquisition action, key, credential, and user. `acquire()` verifies the resulting assertion with that exact purpose context, atomically advances the stored credential counter, and returns only that credential's wrappers for all non-revoked versions. `credentials` must implement scoped `get()` and compare-and-set `compareAndSetCounter()`; `keys.get()` must enforce tenant scope; `authorize()` must throw on denial. KMS does not persist either adapter's records.
 
 Registration verification returns the verified credential material for the caller to store. Authentication verification requires the stored credential public key, ID, and counter and returns the new counter for the caller to update atomically. KMS does not store credentials or challenges. The server API uses `@simplewebauthn/server` for ceremony parsing and cryptographic verification; RP configuration and challenge persistence remain host responsibilities.
 
@@ -42,7 +42,7 @@ Version 2 records contain `{ format: 2, id, algorithm, currentVersion, revision,
 
 ## CRUD contract
 
-Managed records are stored in `database: "app"`, `array: "keys"`, with `type: "cryptographic"`. KMS uses `db.object.read` for exact versions and lineages, `db.object.create` for newly generated versions, and `db.object.update` for lifecycle changes. Each envelope carries the request's `organization_id` and `host`.
+Managed records are stored in `database: "app"`, `array: "keys"`, with `type: "cryptographic"`. KMS uses `db.object.read` for exact versions and lineages, `db.object.create` for newly generated versions, and `db.object.update` for lifecycle changes. Each envelope carries the request's `organizationId` and `host`.
 
 KMS treats a CRUD response containing `error` or `success: false` as failure. A response without either is success; KMS does not wait for CRUD's subsequent distribution or persistence work. CRUD-generated `created` and `updated` metadata is left to CRUD.
 
@@ -56,7 +56,7 @@ Each version is a separate document with a unique ObjectId:
 {
   _id: "24-hex-object-id-for-this-version",
   type: "cryptographic",
-  organization_id: "tenant-object-id",
+  organizationId: "tenant-object-id",
   key: "24-hex-object-id-for-lineage-root",
   version: 1,
   algorithm: "AES-256-GCM",

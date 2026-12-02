@@ -34,19 +34,19 @@ function tenantContext(input, server) {
     const scopes = input.scopes ?? null;
     if (scopes !== null && typeof scopes !== 'object') throw error('scopes must be an object or array.');
     const entries = Array.isArray(scopes) ? scopes : [scopes];
-    const scopedOrganization = entries.find(scope => scope && typeof scope === 'object' && scope.organization_id)?.organization_id;
+    const scopedOrganization = entries.find(scope => scope && typeof scope === 'object' && scope.organizationId)?.organizationId;
     const scopedHost = entries.find(scope => scope && typeof scope === 'object' && scope.host)?.host;
-    const organization_id = input.organization_id ?? scopedOrganization;
+    const organizationId = input.organizationId ?? scopedOrganization;
     const host = input.host ?? scopedHost;
-    if (!organization_id || !host) throw error('organization_id and host are required for every managed key operation.');
-    if (typeof organization_id !== 'string') throw error('organization_id must be a string.');
+    if (!organizationId || !host) throw error('organizationId and host are required for every managed key operation.');
+    if (typeof organizationId !== 'string') throw error('organizationId must be a string.');
     if (typeof host !== 'string' || !host.trim()) throw error('host must be a non-empty hostname.');
-    return { organization_id, host: host.toLowerCase(), scopes };
+    return { organizationId, host: host.toLowerCase(), scopes };
 }
 
 function scopeKey(input, server) {
-    const { organization_id, host, scopes } = tenantContext(input, server);
-    return json({ organization_id, host });
+    const { organizationId, host, scopes } = tenantContext(input, server);
+    return json({ organizationId, host });
 }
 
 function validateRecord(record) {
@@ -126,10 +126,10 @@ export function init(server) {
 
     async function crud(input, method, fields = {}) {
         if (typeof server.db?.execute !== 'function') throw error('server.db.execute is required for managed key operations.');
-        const { organization_id, host } = tenantContext(input, server);
+        const { organizationId, host } = tenantContext(input, server);
         const response = await server.db.execute({
             method,
-            organization_id,
+            organizationId,
             host,
             database: 'app',
             array: KEY_ARRAY,
@@ -164,18 +164,18 @@ export function init(server) {
     }
 
     async function authorize(input, action, keyId) {
-        if (!(input.user_id || input.apikey)) return;
+        if (!(input.userId || input.apikey)) return;
         if (typeof server.authorize?.request !== 'function')
             throw error('Authorization is required for requests carrying user or API-key identity.');
-        const { organization_id, host } = tenantContext(input, server);
+        const { organizationId, host } = tenantContext(input, server);
         await server.authorize.request({
             api: 'kms',
             method: `kms.${action}`,
-            organization_id,
+            organizationId,
             host,
             key: keyId,
             apikey: input.apikey
-        }, input.user_id);
+        }, input.userId);
     }
 
     function normalizeKey(key, context) {
@@ -194,7 +194,7 @@ export function init(server) {
         keyMaterial.fill(0);
         if (!validKeyMaterial)
             throw error('CRUD must return 32-byte key material as a Buffer or base64url string.');
-        record.organization_id ??= context.organization_id;
+        record.organizationId ??= context.organizationId;
         validateRecord(record);
         return record;
     }
@@ -204,16 +204,16 @@ export function init(server) {
         return Object.hasOwn(query, '_id') ? records[0] ?? null : records;
     }
 
-    function set({ key, scopes, organization_id, host } = {}) {
+    function set({ key, scopes, organizationId, host } = {}) {
         const id = asId(key?._id);
         if (key.type !== TYPE) throw error(`Only type "${TYPE}" documents can be cached.`);
-        const context = tenantContext({ scopes, organization_id, host }, server);
-        if (key.organization_id && context.organization_id && key.organization_id !== context.organization_id)
+        const context = tenantContext({ scopes, organizationId, host }, server);
+        if (key.organizationId && context.organizationId && key.organizationId !== context.organizationId)
             throw error('The key organization does not match the requested cache scope.');
         const record = normalizeKey(key, context);
         keys.set(id, record);
         keyScopes.set(id, scopeKey(context, server));
-        keyOrganizations.set(id, context.organization_id);
+        keyOrganizations.set(id, context.organizationId);
         return publicKey(record);
     }
 
@@ -230,7 +230,7 @@ export function init(server) {
         if (!fetched) return null;
         const record = normalizeKey(fetched, context);
         if (idOf(record) !== id) throw error('CRUD returned a different key ObjectId than requested.');
-        set({ key: record, scopes, organization_id: context.organization_id, host: context.host });
+        set({ key: record, scopes, organizationId: context.organizationId, host: context.host });
         return record;
     }
 
@@ -238,8 +238,8 @@ export function init(server) {
         return publicKey(await getRecord(input));
     }
 
-    function invalidate({ scopes, organization_id, host, _id } = {}) {
-        const cacheScope = scopeKey({ scopes, organization_id, host }, server);
+    function invalidate({ scopes, organizationId, host, _id } = {}) {
+        const cacheScope = scopeKey({ scopes, organizationId, host }, server);
         const requestedId = _id == null ? undefined : asId(_id);
         const cached = requestedId ? keys.get(requestedId) : undefined;
         const rootId = cached ? asId(cached.key ?? cached._id) : requestedId;
@@ -266,7 +266,7 @@ export function init(server) {
         const interval = Number(key.rotation?.interval);
         if (closed || !Number.isFinite(interval) || interval <= 0) return;
         if (['destroyed', 'deleted', 'revoked', 'expired'].includes(lifecycle(key)) || key.verification?.status === 'failed') return;
-        const tenant = tenantContext({ scopes, organization_id: key.organization_id, host }, server);
+        const tenant = tenantContext({ scopes, organizationId: key.organizationId, host }, server);
         const rootId = key.key ?? key._id;
         const lockId = `${scopeKey(tenant, server)}:${asId(rootId)}`;
         clearTimeout(rotationTimers.get(lockId));
@@ -308,7 +308,7 @@ export function init(server) {
 
     function scheduleActivation(key, scopes, host) {
         if (closed || !key.verification?.required || key.verification.status === 'verified') return;
-        const tenant = tenantContext({ scopes, organization_id: key.organization_id, host }, server);
+        const tenant = tenantContext({ scopes, organizationId: key.organizationId, host }, server);
         const timerId = `${scopeKey(tenant, server)}:${asId(key._id)}`;
         clearTimeout(activationTimers.get(timerId));
         const activatesAt = Date.parse(key.activates?.on ?? Date.now());
@@ -338,7 +338,7 @@ export function init(server) {
                     scheduleActivation(current, tenant.scopes, tenant.host);
                     return;
                 }
-                set({ key: updated, scopes, organization_id: updated.organization_id, host });
+                set({ key: updated, scopes, organizationId: updated.organizationId, host });
                 scheduleRotation(updated, tenant.scopes, tenant.host);
                 return;
             }
@@ -358,7 +358,7 @@ export function init(server) {
                 scheduleActivation(current, tenant.scopes, tenant.host);
                 return;
             }
-            set({ key: updated, scopes, organization_id: updated.organization_id, host });
+            set({ key: updated, scopes, organizationId: updated.organizationId, host });
         }, Math.min(Math.max(0, retryAt - Date.now()), MAX_TIMER_DELAY));
         timer.unref?.();
         activationTimers.set(timerId, timer);
@@ -383,7 +383,7 @@ export function init(server) {
             if (asId(normalized.key ?? normalized._id) === rootId) recordsById.set(idOf(normalized), normalized);
         }
         const all = [...recordsById.values()];
-        for (const record of all) set({ key: record, scopes, organization_id: context.organization_id, host: context.host });
+        for (const record of all) set({ key: record, scopes, organizationId: context.organizationId, host: context.host });
         return all;
     }
 
@@ -411,7 +411,7 @@ export function init(server) {
             if (record.status !== status) {
                 const updated = { ...record, status };
                 await saveKey(updated, input);
-                set({ key: updated, scopes: input.scopes, organization_id: input.organization_id, host: input.host });
+                set({ key: updated, scopes: input.scopes, organizationId: input.organizationId, host: input.host });
                 if (idOf(record) === idOf(selected)) selected = updated;
             }
         }
@@ -462,13 +462,13 @@ export function init(server) {
                 expires: latest.expires ?? { on: null },
                 revoked: { on: null, by: null },
                 deleted: { on: null, by: null },
-                organization_id: tenantContext(input, server).organization_id,
+                organizationId: tenantContext(input, server).organizationId,
                 type: TYPE
             };
             await createKey(key, input);
             key.verification = await verifyAvailability(input, key, input.verify ?? latest.rotation?.verify);
             if (key.verification.required) await saveKey(key, input);
-            set({ key, scopes: input.scopes, organization_id: input.organization_id, host: input.host });
+            set({ key, scopes: input.scopes, organizationId: input.organizationId, host: input.host });
             scheduleActivation(key, input.scopes, input.host);
             scheduleRotation(key, input.scopes, input.host);
             return publicKey(key);
@@ -481,7 +481,7 @@ export function init(server) {
     async function generate(input = {}) {
         await authorize(input, 'generate');
         const context = tenantContext(input, server);
-        if (!context.organization_id) throw error('Organization scope is required to generate a key.');
+        if (!context.organizationId) throw error('Organization scope is required to generate a key.');
         const id = newId();
         const interval = input.rotation?.interval == null ? null : Number(input.rotation.interval);
         const delay = input.rotation?.delay == null ? DEFAULT_ROTATION_DELAY : Number(input.rotation.delay);
@@ -504,13 +504,13 @@ export function init(server) {
             expires: { on: expiresOn },
             revoked: { on: null, by: null },
             deleted: { on: null, by: null },
-            organization_id: context.organization_id
+            organizationId: context.organizationId
         };
         await createKey(key, input);
         const saved = key;
         saved.verification = await verifyAvailability(input, saved, input.verify ?? input.rotation?.verify);
         if (saved.verification.required) await saveKey(saved, input);
-        set({ key: saved, scopes: input.scopes, organization_id: input.organization_id, host: input.host });
+        set({ key: saved, scopes: input.scopes, organizationId: input.organizationId, host: input.host });
         scheduleActivation(saved, input.scopes, input.host);
         scheduleRotation(saved, input.scopes, input.host);
         return publicKey(saved);
@@ -595,9 +595,9 @@ export function init(server) {
         const key = await getRecord(input);
         if (!key) throw error('Key not found.');
         await authorize(input, 'revoke', key._id);
-        const updated = { ...key, revoked: { on: new Date().toISOString(), by: input.user_id ?? input.by ?? null }, status: 'revoked' };
+        const updated = { ...key, revoked: { on: new Date().toISOString(), by: input.userId ?? input.by ?? null }, status: 'revoked' };
         await saveKey(updated, input);
-        set({ key: updated, scopes: input.scopes, organization_id: input.organization_id, host: input.host });
+        set({ key: updated, scopes: input.scopes, organizationId: input.organizationId, host: input.host });
         return publicKey(updated);
     }
 
@@ -607,7 +607,7 @@ export function init(server) {
         await authorize(input, 'setExpiration', key._id);
         const updated = { ...key, expires: { ...key.expires, on: dateValue(input.on, 'expires.on') } };
         await saveKey(updated, input);
-        set({ key: updated, scopes: input.scopes, organization_id: input.organization_id, host: input.host });
+        set({ key: updated, scopes: input.scopes, organizationId: input.organizationId, host: input.host });
         return publicKey(updated);
     }
 
@@ -615,7 +615,7 @@ export function init(server) {
         const key = await getRecord(input);
         if (!key) throw error('Key not found.');
         await authorize(input, 'delete', key._id);
-        const updated = { ...key, deleted: { on: new Date().toISOString(), by: input.user_id ?? input.by ?? null }, status: 'deleted' };
+        const updated = { ...key, deleted: { on: new Date().toISOString(), by: input.userId ?? input.by ?? null }, status: 'deleted' };
         await saveKey(updated, input);
         keys.delete(asId(key._id));
         keyScopes.delete(asId(key._id));

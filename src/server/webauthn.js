@@ -10,10 +10,10 @@ const canonical = value => value && typeof value === 'object'
     ? Array.isArray(value) ? value.map(canonical) : Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))
     : value;
 const contextKey = value => value == null ? null : JSON.stringify(canonical(value));
-const tenantScope = ({ organization_id, host } = {}) => {
-    if (typeof organization_id !== 'string' || !organization_id || typeof host !== 'string' || !host)
-        throw fail('Trusted organization_id and host are required.');
-    return { organization_id, host: host.toLowerCase() };
+const tenantScope = ({ organizationId, host } = {}) => {
+    if (typeof organizationId !== 'string' || !organizationId || typeof host !== 'string' || !host)
+        throw fail('Trusted organizationId and host are required.');
+    return { organizationId, host: host.toLowerCase() };
 };
 const validRP = rp => {
     if (!rp || typeof rp.rpID !== 'string' || !rp.rpID || typeof rp.rpName !== 'string' || !rp.rpName ||
@@ -65,7 +65,7 @@ export function createWebAuthnServer({ resolveRP, challengeStore, timeout = 60_0
         const entry = await challengeStore.consume({ ceremony, challenge, scope, challengeContext: challengeContext ?? null, now: now() });
         if (!entry) throw fail('The challenge is missing, expired, already used, or belongs to another tenant.');
         if (entry.ceremony !== ceremony || entry.challenge !== challenge ||
-            entry.scope?.organization_id !== scope.organization_id || entry.scope?.host?.toLowerCase() !== scope.host)
+            entry.scope?.organizationId !== scope.organizationId || entry.scope?.host?.toLowerCase() !== scope.host)
             throw fail('Challenge storage returned a mismatched ceremony or tenant scope.');
         if (contextKey(entry.challengeContext) !== contextKey(challengeContext))
             throw fail('Challenge purpose does not match this ceremony request.');
