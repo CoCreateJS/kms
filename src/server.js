@@ -1,6 +1,6 @@
 import {webcrypto} from 'node:crypto';
 import {createKMS} from './core/index.js';
-import managed, {init} from './index.js'; // Existing KMS implementation (unchanged)
+import managed, {init} from './index.js';
 import {createClientKeyAccessServer,createWebAuthnServer} from './server/index.js';
 import kms from './node-kms.js';
 const standalone=createKMS(webcrypto);

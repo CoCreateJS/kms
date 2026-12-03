@@ -20,51 +20,38 @@ import KMS from "@cocreate/kms";
 this.kms = KMS.init(this);
 ```
 
-Pass the trusted tenant context resolved for the request. The same KMS service instance serves every tenant; key records and cache entries are scoped by organization and hostname.
+Pass the trusted `organizationId` and `host` on each managed call. KMS generates and persists the material in CoCreateDB's `app.keys` array. Reads and cryptographic operations use the current database records.
 
 ```js
-const key = await server.kms.generate({
-  organizationId,
-  host,
+const tenant = { organizationId, host };
+const key = await server.kms.create({
+  ...tenant,
+  type: "cryptographic",
+  identifier: "app.data",
+  purpose: "envelope-encryption",
+  algorithm: "AES-256-GCM",
   name: "Application data"
 });
 
 const encrypted = await server.kms.encrypt({
-  organizationId,
-  host,
-  _id: key._id,
-  data: { message: "private" }
+  ...tenant, identifier: "app.data", data: "private message"
 });
+const { data } = await server.kms.decrypt({ ...tenant, ...encrypted });
 
-const result = await server.kms.decrypt({
-  organizationId,
-  host,
-  data: encrypted.data,
-  metadata: encrypted.metadata
-});
+// An exact version and the current version of a lineage are separate lookups.
+await server.kms.read({ ...tenant, uuid: key.uuid });
+await server.kms.read({ ...tenant, identifier: "app.data" });
 ```
 
-KMS returns public key metadata without exposing key material. Encrypted values include metadata identifying the exact key version used, so decryption does not silently switch to a newer key.
+Use `create`, `read`, `update`, and `delete` to manage records. Use `rotate`, `revoke`, `setExpiration`, and `destroy` for lifecycle operations. Encryption records the version UUID in the ciphertext metadata. KMS also reads legacy ciphertexts that reference an ObjectId.
 
-### Managed key lifecycle
+For temporary or caller-managed material, use `server.kms.security` directly. For example, `server.kms.security.generateVapidKeys()` returns a P-256 pair without writing a record.
 
-| Method | Purpose |
-|---|---|
-| `generate()` | Create the first key version for the current tenant. |
-| `encrypt()` / `decrypt()` | Encrypt application data and decrypt it with its original key version. |
-| `get()` / `set()` | Retrieve a key or place one in the local process cache. |
-| `rotate()` | Create a new version in an existing key lineage. |
-| `setExpiration()` | Set or clear a version’s expiration. |
-| `revoke()` | Revoke a specific key version. |
-| `delete()` | Mark a key version logically deleted. |
-| `destroy()` | Clear local key material after explicit dependency confirmation. |
-| `invalidate()` / `close()` | Clear cached keys or release KMS resources. |
+### Web Push VAPID keys
 
-Managed encryption uses AES-256-GCM envelope encryption. Key versions use unique identifiers and retain historical versions for decryption unless their lifecycle state prevents access. Rotation does not re-encrypt existing application data.
+Notification uses `kms.read({ ...tenant, identifier: "notification.vapid" })` to fetch the shared public key and `kms.create()` with `algorithm: "ES256"` and `purpose: "vapid"` to provision it. A subscription stores the exact key UUID. A trusted server caller can use `kms.read({ ...tenant, uuid, material: true })` to obtain the matching pair and sign with `kms.security.createVapidToken()`.
 
-Managed key records are read and written through `server.crud.send()` in the `app` database's `keys` array, using `type: "cryptographic"`. Each request includes its `organizationId` and `host`. CRUD owns its in-memory data path, peer distribution, retries, and configured persistence. KMS treats a CRUD response without `error` (and without `success: false`) as success and does not wait for later persistence work. CRUD also owns `created` and `updated` metadata; KMS owns key-specific lifecycle fields.
-
-The server context supplies tools such as CRUD and authorization. KMS does not resolve hostnames or infer a tenant from server-wide state. The HTTP/Cluster layer resolves hostname to organization before dispatch and supplies that tenant context to each managed KMS call.
+VAPID keys have no automatic rotation by default. A push subscription is bound to the public key used to create it. Keep historical versions available for their existing subscriptions or have clients subscribe again when replacing the key.
 
 ### Server cryptography namespace
 

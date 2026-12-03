@@ -1,24 +1,21 @@
 # API and Key Records
 
-All public methods accept one object argument. `init(server)` returns a stable API object for that server context. Every managed operation requires a trusted `organizationId` and `host`, supplied at the top level or in `scopes`.
+Managed methods accept one flat object with trusted `organizationId` and `host`. `init(server)` returns the managed API. `kms.security` exposes standalone helpers for callers that manage their own material.
 
-## Methods
-
-| Method | Responsibility |
+| Method | Behavior |
 |---|---|
-| `generate({ organizationId, host, name?, description?, tags?, rotation?, expires? })` | Generate and create version 1 in CRUD, cache its material, and return public metadata. |
-| `encrypt({ organizationId, host, _id, data, context? })` | Resolve the newest eligible version and return ciphertext plus metadata. |
-| `decrypt({ organizationId, host, data, metadata, allowExpired?, allowRevoked? })` | Read the exact referenced version and decrypt. |
-| `get({ organizationId, host, _id })` | Resolve an exact version from the tenant-scoped cache or CRUD. |
-| `set({ organizationId, host, key })` | Add a trusted server-side key record to the tenant-scoped local cache. |
-| `invalidate({ organizationId, host, _id? })` | Remove a key or lineage from this process's cache after an external lifecycle change. |
-| `rotate({ organizationId, host, _id, delay?, verify? })` | Read a lineage, create a new version in CRUD, and preserve historical versions. |
-| `revoke({ organizationId, host, _id, by? })` | Update the version's revocation metadata in CRUD. |
-| `setExpiration({ organizationId, host, _id, on })` | Set or clear expiration in CRUD; pass `on: null` to clear it. |
-| `delete({ organizationId, host, _id, by? })` | Mark the version logically deleted in CRUD. |
-| `destroy({ organizationId, host, _id, confirm, dependenciesCleared })` | Clear local key material and update the record after explicit confirmation. |
+| `create({ organizationId, host, type?, identifier?, purpose?, algorithm?, name?, description?, rotation?, activates?, expires? })` | Generate and persist the first version. Defaults to `cryptographic` and `AES-256-GCM`. Use `ES256` for P-256. |
+| `read({ organizationId, host, uuid?, identifier?, type?, purpose?, material? })` | Return an exact version by UUID, the current eligible version by identifier, or an array containing one eligible version per lineage by type and purpose. Exact and identifier reads return `null` for no match. |
+| `update({ organizationId, host, uuid, name?, description?, rotation?, activates?, expires? })` | Patch mutable metadata. Rotation options merge by field. Pass `null` to remove optional fields. |
+| `delete({ organizationId, host, uuid, by? })` | Logically delete the version. |
+| `rotate({ organizationId, host, uuid, delay?, verify? })` | Create the next version while retaining earlier versions. |
+| `revoke({ organizationId, host, uuid, by? })` | Revoke the selected version. |
+| `setExpiration({ organizationId, host, uuid, expires })` | Set or clear expiration. |
+| `destroy({ organizationId, host, uuid, confirm, dependenciesCleared })` | Remove usable material from the selected record after confirmation. |
+| `encrypt({ organizationId, host, identifier?, uuid?, data, context? })` | Encrypt using the current eligible AES version of the selected lineage. |
+| `decrypt({ organizationId, host, data, metadata, allowExpired?, allowRevoked? })` | Decrypt using the exact version named by the ciphertext. |
 
-`close()` releases local timers and cached key records. It also clears the singleton registration for that server object so it can be initialized again.
+`read()` returns metadata and any public key by default. `material: true` is a server capability. For calls carrying a user or API key identity, KMS requests authorization for `kms.readMaterial` before reading. Server code supplies trusted context and must keep this capability behind its authorization boundary. `close()` cancels the instance's lifecycle timers.
 
 ## WebAuthn ceremony APIs
 
@@ -40,34 +37,26 @@ PRF results must be 32-byte values returned by a WebAuthn assertion and remain i
 
 Version 2 records contain `{ format: 2, id, algorithm, currentVersion, revision, versions }`. Each version has its own wrapper set, status (`active`, `historical`, `retired`, or `revoked`), and optional `encryptUntil` / `decryptUntil` dates. Deadlines default to null. Version 1 records and ciphertexts remain readable; the next successful update migrates the record to version 2 without rewriting old ciphertext.
 
-## CRUD contract
+## Managed record
 
-Managed records are stored in `database: "app"`, `array: "keys"`, with `type: "cryptographic"`. KMS uses `db.object.read` for exact versions and lineages, `db.object.create` for newly generated versions, and `db.object.update` for lifecycle changes. Each envelope carries the request's `organizationId` and `host`.
-
-KMS treats a CRUD response containing `error` or `success: false` as failure. A response without either is success; KMS does not wait for CRUD's subsequent distribution or persistence work. CRUD-generated `created` and `updated` metadata is left to CRUD.
-
-Key material is included in the managed CRUD record and is never included in KMS's public key metadata result. Protect access to the shared `keys` array using the host application's authorization policies.
-
-## Key record
-
-Each version is a separate document with a unique ObjectId:
+KMS awaits the response from `server.db.execute()` for managed records in `app.keys`. `organizationId` and `host` are envelope fields. CoCreateDB owns persistence and replication.
 
 ```js
 {
-  _id: "24-hex-object-id-for-this-version",
+  uuid,
   type: "cryptographic",
-  organizationId: "tenant-object-id",
-  key: "24-hex-object-id-for-lineage-root",
+  identifier: "notification.vapid",
+  purpose: "vapid",
+  name: "Push Notifications",
+  description: "Application push notification signing key",
+  algorithm: "ES256",
+  root: uuid,
   version: 1,
-  algorithm: "AES-256-GCM",
-  keyMaterial: "base64url-encoded-32-byte-key",
-  status: "active",
-  rotation: { interval: null, delay: 60000 },
-  activates: { on: "ISO-8601 timestamp" },
-  expires: { on: null },
-  revoked: { on: null, by: null },
-  deleted: { on: null, by: null }
+  key: { publicKey, privateKey },
+  status: "active"
 }
 ```
 
-The lineage root has `key` equal to its own `_id`; later versions point to that root. `metadata.key` in ciphertext identifies the exact version document. `name`, `description`, and `tags` are optional descriptions, never identifiers. Public methods return metadata without `keyMaterial`.
+`uuid` identifies a version. `root` references the original record UUID. The original record has `root === uuid`, and each rotation keeps that same `root`. `key` contains the cryptographic material. `identifier` identifies the lineage in its tenant scope and remains stable across rotation. `purpose` classifies the key. `name` and `description` are editable. AES material is a base64url string. Optional lifecycle fields are written when applicable. Protect direct access to the key array with database authorization.
+
+CoCreateDB reserves its top-level `root` field for record routing. KMS stores the lineage reference in `keyRoot` and exposes it as `root` in its API. Persisted `key` holds the material. KMS can still read records that stored the lineage in `key` and the material in `keyMaterial`.

@@ -8,23 +8,15 @@ KMS is a server service, not a tenant-specific object factory. Cluster initializ
 server.kms = KMS.init(server);
 ```
 
-Calling `init()` again with the same server object returns the same API instance. The instance owns process-local caches and timers. Each worker or server process has its own instance and cache.
-
-The server object supplies tools such as `server.crud` and authorization. It is not the tenant identity and KMS does not attach itself to the server; the caller performs that assignment.
+Calling `init()` again with the same server object returns the same API. Each instance keeps lifecycle timers that reference UUIDs. Managed keys live in CoCreateDB.
 
 ## Tenant context
 
-The HTTP/Cluster layer resolves the request hostname to an organization and passes trusted `organizationId` and `host` values to KMS. Every managed operation requires both values, either at the top level or within the accepted `scopes` context. KMS does not resolve hostnames, infer an organization from server-wide defaults, or select a tenant at initialization.
-
-Every CRUD envelope includes the operation's `organizationId` and `host`. Key cache entries are isolated by that same pair, so a key cached for one tenant cannot satisfy a request for another tenant. Callers must only pass trusted tenant context established by the host application.
+The host application resolves the tenant and passes trusted `organizationId` and `host` on each call. KMS forwards those values in the CRUD envelope. The database stores managed cryptographic records in `app.keys`.
 
 ## Data operations
 
-KMS uses `server.crud.send()` directly for managed key records in the `app` database and `keys` array. Records are distinguished by `type: "cryptographic"` and include a tenant's organization identity. KMS performs reads, creates, and updates needed by its API. It does not implement a database, provider adapter, replication process, or separate persistence path.
-
-CRUD handles its in-memory data path, peer distribution, retries, and configured persistence. KMS considers the request successful when CRUD returns without `error` and without `success: false`; it does not wait for later persistence or peer work.
-
-CRUD owns database-managed `created` / `updated` metadata. KMS owns cryptographic material, key versions, activation, expiration, revocation, and logical deletion metadata.
+KMS generates key material using its security capabilities, manages lineage versions, and evaluates lifecycle state on each managed use. It awaits CRUD responses. CoCreateDB owns caching, indexing, persistence, replication, and database metadata. Private and symmetric material is available through authorized server calls to `kms.read()`.
 
 ## Portable cryptography
 
