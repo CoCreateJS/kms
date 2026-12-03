@@ -124,11 +124,11 @@ export function init(server) {
     const rotationLocks = new Map();
     let closed = false;
 
-    async function crud(input, method, fields = {}) {
+    async function crud(input, execute, fields = {}) {
         if (typeof server.db?.execute !== 'function') throw error('server.db.execute is required for managed key operations.');
         const { organizationId, host } = tenantContext(input, server);
         const response = await server.db.execute({
-            method,
+            execute,
             organizationId,
             host,
             database: 'app',
@@ -137,7 +137,7 @@ export function init(server) {
         });
         const errors = Array.isArray(response?.error) ? response.error : response?.error ? [response.error] : [];
         if (response?.success === false || errors.length)
-            throw error(errors.map(item => item?.message ?? item).join('; ') || `${method} failed.`);
+            throw error(errors.map(item => item?.message ?? item).join('; ') || `${execute} failed.`);
         return response;
     }
 
@@ -170,7 +170,7 @@ export function init(server) {
         const { organizationId, host } = tenantContext(input, server);
         await server.authorize.request({
             api: 'kms',
-            method: `kms.${action}`,
+            execute: `kms.${action}`,
             organizationId,
             host,
             key: keyId,

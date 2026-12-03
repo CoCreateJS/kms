@@ -53,20 +53,20 @@ test('managed key lifecycle and envelope format remain compatible', async () => 
             async execute(request) {
                 if (request.organizationId !== 'aaaaaaaaaaaaaaaaaaaaaaaa' || request.host !== 'kms.example.test')
                     return { error: 'tenant context missing' };
-                if (request.method === 'db.object.create') {
+                if (request.execute === 'db.object.create') {
                     records.set(request.object._id, structuredClone(request.object));
                     return { object: [request.object] };
                 }
-                if (request.method === 'db.object.update') {
+                if (request.execute === 'db.object.update') {
                     records.set(request.object._id, { ...records.get(request.object._id), ...structuredClone(request.object) });
                     return { object: [records.get(request.object._id)] };
                 }
-                if (request.method === 'db.object.read') {
+                if (request.execute === 'db.object.read') {
                     const found = [...records.values()].filter(record =>
                         Object.entries(request.filter.query).every(([key, value]) => record[key] === value));
                     return { object: structuredClone(found) };
                 }
-                return { error: `unsupported method: ${request.method}` };
+                return { error: `unsupported method: ${request.execute}` };
             }
         }
     };

@@ -27,7 +27,7 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
     if (typeof authorize !== 'function') throw fail('authorize() is required.');
 
     async function authorizedCredential(context, keyId, credentialID) {
-        await authorize({ api: 'kms', method: 'kms.clientKey.acquire', key: keyId, ...context });
+        await authorize({ api: 'kms', execute: 'kms.clientKey.acquire', key: keyId, ...context });
         const credential = await credentials.get({ credentialID, ...context });
         const revoked = credential?.revoked === true || !!credential?.revoked?.on;
         const deleted = credential?.deleted === true || !!credential?.deleted?.on;
