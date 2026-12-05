@@ -70,7 +70,7 @@ function fixture() {
                 const { object, filter } = request;
                 if (request.execute === 'db.object.create') {
                     if (records.has(object.uuid)) return { error: 'duplicate identity' };
-                    const saved = { ...structuredClone(object), root: 'object' };
+                    const saved = { ...structuredClone(object), _tree: 'object' };
                     records.set(object.uuid, saved);
                     return { object: [saved] };
                 }
@@ -108,8 +108,9 @@ test('managed CRUD uses UUIDs, keeps lifecycle fields optional, and reads change
         const saved = records.get(uuid);
         for (const field of ['organizationId', 'host', 'rotation', 'activates', 'expires', 'revoked', 'deleted'])
             assert.equal(Object.hasOwn(saved, field), false, field);
-        assert.equal(saved.keyRoot, uuid);
-        assert.equal(saved.root, 'object');
+        assert.equal(saved.root, uuid);
+        assert.equal(Object.hasOwn(saved, 'keyRoot'), false);
+        assert.equal(saved._tree, 'object');
         assert.equal(typeof saved.key, 'string');
         assert.equal(Object.hasOwn(saved, 'keyMaterial'), false);
         assert.equal((await kms.read({ ...tenant, identifier: 'app.data' })).key, undefined);
@@ -118,7 +119,7 @@ test('managed CRUD uses UUIDs, keeps lifecycle fields optional, and reads change
 
         const next = await kms.rotate({ ...tenant, uuid, delay: 0 });
         assert.equal(next.root, uuid);
-        assert.equal(records.get(next.uuid).keyRoot, uuid);
+        assert.equal(records.get(next.uuid).root, uuid);
         assert.equal(next.version, 2);
         assert.equal((await kms.read({ ...tenant, identifier: 'app.data' })).uuid, next.uuid);
 
@@ -136,7 +137,8 @@ test('managed CRUD uses UUIDs, keeps lifecycle fields optional, and reads change
             assert.equal(saved.deleted, 'system');
             await kms.destroy({ ...tenant, uuid, confirm: uuid, dependenciesCleared: true });
             assert.equal(saved.key, null);
-            assert.equal(saved.keyRoot, uuid);
+            assert.equal(saved.root, uuid);
+            assert.equal(Object.hasOwn(saved, 'keyRoot'), false);
         } finally {
             fresh.close();
         }
@@ -223,7 +225,7 @@ test('automatic rotation shares the next UUID across instances and keeps the pre
         assert.equal(records.size, 2);
         assert.equal((await b.read(selector)).uuid, initial.uuid);
         const next = [...records.values()].find(record => record.version === 2);
-        assert.equal(next.keyRoot, initial.uuid);
+        assert.equal(next.root, initial.uuid);
         assert.equal((await a.read({ ...tenant, uuid: next.uuid })).status, 'pending');
     } finally {
         a.close();

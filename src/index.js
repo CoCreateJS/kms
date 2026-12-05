@@ -57,15 +57,17 @@ function metadata(record) {
 }
 
 function normalize(value) {
-    const { _id, organizationId, host, root, parent, keyRoot, key, keyMaterial, publicKey, privateKey, ...record } = value;
-    // CoCreateDB reserves root for record routing. Older KMS records used key for the lineage.
-    record.root = keyRoot ?? key ?? record.uuid;
-    record.key = keyRoot ? key : keyMaterial;
+    const { _id, organizationId, host, parent, keyRoot, key, keyMaterial, publicKey, privateKey, ...record } = value;
+    // Read legacy records while making `root` the canonical persisted lineage.
+    const hasLineage = record.root != null && record.root !== 'object';
+    if (!hasLineage) delete record.root; // legacy CoCreateDB tree marker
+    record.root = record.root ?? keyRoot ?? key ?? record.uuid;
+    record.key = keyRoot || hasLineage ? key : keyMaterial;
     if (record.algorithm === 'ECDSA-P256' && record.purpose === 'web-push-vapid') {
         Object.assign(record, {
             type: TYPE, purpose: 'vapid', identifier: 'notification.vapid',
             algorithm: 'ES256', root: record.uuid, version: 1,
-            key: keyRoot ? key : { publicKey, privateKey }
+            key: keyRoot || hasLineage ? key : { publicKey, privateKey }
         });
     }
     record.type = TYPE;
@@ -149,7 +151,7 @@ export function init(server) {
     }
 
     async function versions(input, root) {
-        const records = await query(input, { $or: [{ keyRoot: root }, { key: root }] });
+        const records = await query(input, { $or: [{ root }, { keyRoot: root }, { key: root }] });
         return records.filter(record => record.root === root);
     }
 
@@ -318,8 +320,7 @@ export function init(server) {
         if (algorithm === ALGORITHM) record.key = randomBytes(KEY_BYTES).toString('base64url');
         else if (algorithm === 'ES256') record.key = security.generateVapidKeys();
         else throw error(`Unsupported key algorithm: ${algorithm}`);
-        const { root: keyRoot, ...object } = record;
-        const [saved] = await crud(input, 'create', { object: { ...object, keyRoot } });
+        const [saved] = await crud(input, 'create', { object: record });
         if (!saved) throw error('Database did not return the created key.');
         const created = normalize(saved);
         schedule(input, created);
@@ -329,12 +330,12 @@ export function init(server) {
     async function update(input) {
         if (!input.uuid) throw error('uuid is required.');
         await authorize(input, input[internal]?.action ?? 'update');
-        const $set = { ...input[internal]?.fields };
-        const $unset = {};
+        const record = await exact(input);
+        if (!record) throw error('Managed key not found.');
+        const $set = { root: record.root, ...input[internal]?.fields };
+        // Any persisted mutation also migrates the old lineage alias.
+        const $unset = { keyRoot: true };
         if (input[internal]?.action === 'destroy') {
-            const record = await exact(input);
-            if (!record) throw error('Managed key not found.');
-            $set.keyRoot = record.root;
             Object.assign($unset, { keyMaterial: true, publicKey: true, privateKey: true });
         }
         for (const field of ['name', 'description', 'tags', 'activates', 'expires']) {
@@ -362,9 +363,9 @@ export function init(server) {
             ] }, limit: 1 }
         });
         if (!saved || !isManaged(saved)) throw error('Managed key not found.');
-        const record = normalize(saved);
-        schedule(input, record);
-        return metadata(record);
+        const updatedRecord = normalize(saved);
+        schedule(input, updatedRecord);
+        return metadata(updatedRecord);
     }
 
     async function rotate(input) {

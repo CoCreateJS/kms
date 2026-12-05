@@ -4,6 +4,8 @@
 
 CoCreate KMS provides a managed server API for generating cryptographic keys, encrypting and decrypting application data, rotating key versions, and enforcing key lifecycle state. It also provides standalone Web Crypto and JOSE utilities for browser and Node applications.
 
+Managed key records use `root` as the lineage UUID (the original key UUID for every version). Older `keyRoot` records remain readable and are normalized to `root`; new writes use `root`. CoCreateDB stores its internal tree selector separately as `_tree`, so `root` remains an ordinary application property.
+
 ## Install
 
 ```sh
