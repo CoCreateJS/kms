@@ -1,18 +1,27 @@
 {
   "name": "@cocreate/kms",
   "version": "2.0.0",
-  "description": "Tenant-scoped cryptographic key management and cryptographic utilities for CoCreate.",
+  "description": "Tenant-scoped JavaScript key management with versioned key lifecycle and envelope encryption. Provides portable Web Crypto utilities for key generation, encryption, decryption and rotation across browser and Node.js applications.",
   "keywords": [
-    "cocreate",
+    "cocreatejs",
+    "javascript",
+    "nodejs",
+    "browser",
     "kms",
     "key-management",
-    "encryption",
     "cryptography",
+    "encryption",
+    "decryption",
+    "envelope-encryption",
+    "webcrypto",
+    "aes-gcm",
     "key-rotation",
-    "secret-management",
+    "key-lifecycle",
+    "secrets",
     "multi-tenant",
-    "esm",
-    "server"
+    "security",
+    "webauthn",
+    "portable-cryptography"
   ],
   "type": "module",
   "engines": {
