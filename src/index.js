@@ -126,11 +126,15 @@ export function init(server) {
     }
 
     async function authorize(input, action) {
-        if (!input.userId && !input.apikey) return;
-        await server.authorize.request({
-            ...context(input), api: 'kms', execute: `kms.${action}`,
-            key: input.uuid ?? input.identifier, apikey: input.apikey
-        }, input.userId);
+        if (!input.userId && !input.apikey) return input;
+        Object.assign(input, context(input), {
+            api: 'kms', execute: `kms.${action}`, key: input.uuid ?? input.identifier
+        });
+        delete input.authorize;
+        const authorization = await server.authorize.request(input);
+        if (authorization.authorize !== true)
+            throw Object.assign(error('Operation is not authorized.'), { code: 'AUTHORIZATION_DENIED' });
+        return authorization;
     }
 
     function isManaged(record) {
@@ -221,7 +225,7 @@ export function init(server) {
 
     async function read(input) {
         const options = input[internal] ?? {};
-        if (!options.secret && !options.authorized) await authorize(input, input.material ? 'readMaterial' : 'read');
+        if (!options.secret && !options.authorized) input = await authorize(input, input.material ? 'readMaterial' : 'read');
         let selected;
         if (input.uuid) {
             selected = await exact(input, options.legacy);
@@ -288,7 +292,7 @@ export function init(server) {
         const root = input[internal]?.root;
         // New named lineages and each rotation candidate have a common UUID across workers.
         const uuid = root || identifier ? versionUuid(scope, root ?? identifier, version) : randomUUID();
-        if (!root) await authorize({ ...input, uuid }, 'create');
+        if (!root) input = await authorize({ ...input, uuid }, 'create');
         if (type !== TYPE) throw error('Managed keys must have type cryptographic.');
         const purpose = input.purpose ?? (algorithm === ALGORITHM ? ENCRYPTION_PURPOSE : undefined);
         const rotation = rotationFields(input.rotation);
@@ -329,7 +333,7 @@ export function init(server) {
 
     async function update(input) {
         if (!input.uuid) throw error('uuid is required.');
-        await authorize(input, input[internal]?.action ?? 'update');
+        input = await authorize(input, input[internal]?.action ?? 'update');
         const record = await exact(input);
         if (!record) throw error('Managed key not found.');
         const $set = { root: record.root, ...input[internal]?.fields };
@@ -369,7 +373,7 @@ export function init(server) {
     }
 
     async function rotate(input) {
-        await authorize(input, 'rotate');
+        input = await authorize(input, 'rotate');
         const selected = await read({ ...input, material: false, [internal]: { authorized: true } });
         if (!selected) throw error('Managed key not found.');
         const [latest] = await lineage(input, selected);
@@ -415,7 +419,7 @@ export function init(server) {
     }
 
     async function encrypt(input = {}) {
-        await authorize(input, 'encrypt');
+        input = await authorize(input, 'encrypt');
         if (!Object.hasOwn(input, 'data')) throw error('data is required.');
         const key = await read({ ...input, material: false, algorithm: ALGORITHM, [internal]: { secret: true, current: true } });
         if (!key) throw error('No eligible encryption key was found.');
@@ -457,7 +461,7 @@ export function init(server) {
     async function decrypt(input = {}) {
         const metadata = input.metadata;
         if (typeof input.data !== 'string' || !metadata?.key) throw error('data and metadata.key are required.');
-        await authorize({ ...input, uuid: metadata.key }, 'decrypt');
+        input = await authorize({ ...input, uuid: metadata.key }, 'decrypt');
         if (![1, 2].includes(metadata.format) || metadata.algorithm !== ALGORITHM)
             throw error('Unsupported encryption metadata.');
         const key = await read({ ...input, material: false, uuid: metadata.key, algorithm: ALGORITHM,
