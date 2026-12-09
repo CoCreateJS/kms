@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { kms as securityHelpers } from './node-kms.js';
+import { encryptWebPush } from './server/web-push.js';
 
 const TYPE = 'cryptographic';
 const SUPPORTED_TYPES = ['cryptographic', 'key'];
@@ -12,7 +13,7 @@ const instances = new WeakMap();
 const KEY_ARRAY = 'keys';
 const ENCRYPTION_PURPOSE = 'envelope-encryption';
 const security = Object.freeze(Object.fromEntries(
-    Object.entries(securityHelpers).filter(([name, helper]) => name !== 'KMS' && typeof helper === 'function')
+    [...Object.entries(securityHelpers).filter(([name, helper]) => name !== 'KMS' && typeof helper === 'function'), ['encryptWebPush', encryptWebPush]]
 ));
 
 const error = message => new Error(`[CoCreateKMS] ${message}`);
