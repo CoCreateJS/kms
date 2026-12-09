@@ -38,6 +38,7 @@ export function createClientKeyManager({
 } = {}) {
     const kms = createKMS(webcrypto);
     const active = new Map();
+    const pendingActivations = new Map();
     const persistent = !!(storage && typeof storage.get === 'function' && typeof storage.set === 'function');
 
     function duration(value, fallback, label) {
@@ -48,18 +49,27 @@ export function createClientKeyManager({
     }
 
     function lock(id) {
+        const pending = pendingActivations.delete(id);
         const state = active.get(id);
-        if (!state) return false;
+        if (!state) return pending;
         cancel(state.timer);
         active.delete(id);
         return true;
     }
 
+    async function withActivation(id, operation) {
+        const token = Symbol();
+        pendingActivations.set(id, token);
+        try { return await operation(token); }
+        finally { if (pendingActivations.get(id) === token) pendingActivations.delete(id); }
+    }
+
     function scheduleExpiration(id, state) {
         pruneVersionKeys(state);
         const deadlines = [state.accessExpiresAt, state.inactivityExpiresAt];
-        for (const version of state.versionPolicies.values()) {
-            if (version.decryptUntil) deadlines.push(Date.parse(version.decryptUntil));
+        for (const [number, version] of state.versionPolicies) {
+            const deadline = Date.parse(version.decryptUntil);
+            if (state.keys.has(number) && deadline > now()) deadlines.push(deadline);
         }
         const expiresAt = Math.min(...deadlines);
         state.timer = schedule(() => {
@@ -90,10 +100,12 @@ export function createClientKeyManager({
         return key;
     }
 
-    function activate(id, keys, currentVersion, credentialID, accessDuration, inactivityTimeout, versionPolicies) {
+    function activate(id, keys, currentVersion, credentialID, accessDuration, inactivityTimeout, versionPolicies, token, revision = 0) {
+        if (pendingActivations.get(id) !== token) throw fail('Key activation was canceled by a lock, policy change, or newer operation.');
         lock(id);
         const state = {
             keys,
+            revision,
             currentVersion,
             versionPolicies,
             credentialID,
@@ -108,7 +120,8 @@ export function createClientKeyManager({
 
     function usable(id) {
         const state = active.get(id);
-        if (!state || now() >= Math.min(state.accessExpiresAt, state.inactivityExpiresAt)) {
+        if (!state) throw fail(`Key "${id}" is locked or its access period expired.`);
+        if (now() >= Math.min(state.accessExpiresAt, state.inactivityExpiresAt)) {
             lock(id);
             throw fail(`Key "${id}" is locked or its access period expired.`);
         }
@@ -174,17 +187,37 @@ export function createClientKeyManager({
         return normalizeRecord(await storage.get(id), id);
     }
 
-    async function saveRecord(id, previous, next) {
+    async function saveRecord(id, previous, next, newKey) {
         if (typeof storage.compareAndSet !== 'function')
             throw fail('storage.compareAndSet(id, expectedRevision, nextRecord) is required for key rotation and credential changes.');
         const saved = await storage.compareAndSet(id, previous.revision, next);
         if (!saved) throw fail('Key record changed during the operation; reload it and retry.');
+        pendingActivations.delete(id);
+        const state = active.get(id);
+        // Storage responses may arrive out of commit order. Never let an older
+        // successful write undo a newer policy already applied in this manager.
+        if (state && next.revision > state.revision) {
+            if (state.credentialID && !next.versions.find(version => version.version === next.currentVersion)
+                .wrappings.some(wrapper => wrapper.credentialID === state.credentialID)) {
+                lock(id);
+                return;
+            }
+            state.revision = next.revision;
+            state.currentVersion = next.currentVersion;
+            state.versionPolicies = new Map(next.versions.map(version => [version.version, version]));
+            if (newKey) state.keys.set(next.currentVersion, newKey);
+            cancel(state.timer);
+            scheduleExpiration(id, state);
+        }
     }
 
     function requireCAS(operation) {
         if (typeof storage?.compareAndSet !== 'function')
             throw fail(`storage.compareAndSet(id, expectedRevision, nextRecord) is required for ${operation}.`);
     }
+
+    const availableVersion = version => !['revoked', 'retired'].includes(version.status) &&
+        (!version.decryptUntil || Date.parse(version.decryptUntil) > now());
 
     function findWrapping(version, credentialID) {
         const wrapper = version.wrappings.find(item => item.credentialID === credentialID);
@@ -247,67 +280,71 @@ export function createClientKeyManager({
     async function createProtected({ id: rawId, credentialID, prfInput, prfOutput, accessDuration, inactivityTimeout } = {}) {
         const keyId = identity(rawId);
         if (!persistent) throw fail('A storage adapter is required to create a persistent protected key.');
+        if (typeof storage.create !== 'function' && typeof storage.compareAndSet !== 'function')
+            throw fail('Atomic storage.create() or storage.compareAndSet() is required to create a protected key.');
         if (typeof credentialID !== 'string' || !credentialID) throw fail('credentialID is required.');
         const access = duration(accessDuration, defaultAccessDuration, 'accessDuration');
         const idle = duration(inactivityTimeout, defaultInactivityTimeout, 'inactivityTimeout');
         const input = secretBytes(prfInput, 'PRF input');
         const output = secretBytes(prfOutput, 'WebAuthn PRF result');
-        const rawKey = await kms.crypto.generateKey({ algorithm: 'aes-256-gcm' });
-        try {
-            if (await storage.get(keyId)) throw fail(`A protected key record already exists for "${keyId}".`);
-            const wrapper = await wrapVersion(rawKey, keyId, 1, credentialID, input, output);
-            const key = await kms.crypto.importKey(rawKey, {
-                algorithm: 'aes-256-gcm', format: 'raw', extractable: false, usage: ['encrypt', 'decrypt']
-            });
-            const createdAt = new Date(now()).toISOString();
-            const record = {
-                format: 2,
-                id: keyId,
-                algorithm: 'AES-256-GCM',
-                currentVersion: 1,
-                revision: 0,
-                createdAt,
-                versions: [{ version: 1, format: 2, createdAt, status: 'active', wrappings: [wrapper] }]
-            };
-            if (typeof storage.create === 'function') {
-                if (!await storage.create(keyId, record)) throw fail(`A protected key record already exists for "${keyId}".`);
-            } else if (typeof storage.compareAndSet === 'function') {
-                if (!await storage.compareAndSet(keyId, null, record)) throw fail(`A protected key record already exists for "${keyId}".`);
-            } else {
-                await storage.set(keyId, record);
+        return withActivation(keyId, async token => {
+            const rawKey = await kms.crypto.generateKey({ algorithm: 'aes-256-gcm' });
+            try {
+                if (await storage.get(keyId)) throw fail(`A protected key record already exists for "${keyId}".`);
+                const wrapper = await wrapVersion(rawKey, keyId, 1, credentialID, input, output);
+                const key = await kms.crypto.importKey(rawKey, {
+                    algorithm: 'aes-256-gcm', format: 'raw', extractable: false, usage: ['encrypt', 'decrypt']
+                });
+                const createdAt = new Date(now()).toISOString();
+                const record = {
+                    format: 2,
+                    id: keyId,
+                    algorithm: 'AES-256-GCM',
+                    currentVersion: 1,
+                    revision: 0,
+                    createdAt,
+                    versions: [{ version: 1, format: 2, createdAt, status: 'active', wrappings: [wrapper] }]
+                };
+                if (typeof storage.create === 'function') {
+                    if (!await storage.create(keyId, record)) throw fail(`A protected key record already exists for "${keyId}".`);
+                } else {
+                    if (!await storage.compareAndSet(keyId, null, record)) throw fail(`A protected key record already exists for "${keyId}".`);
+                }
+                activate(keyId, new Map([[1, key]]), 1, credentialID, access, idle, new Map(record.versions.map(version => [version.version, version])), token, record.revision);
+                return publicMetadata(record);
+            } finally {
+                rawKey.fill(0);
+                input.fill(0);
+                output.fill(0);
             }
-            activate(keyId, new Map([[1, key]]), 1, credentialID, access, idle, new Map(record.versions.map(version => [version.version, version])));
-            return publicMetadata(record);
-        } finally {
-            rawKey.fill(0);
-            input.fill(0);
-            output.fill(0);
-        }
+        });
     }
 
     async function unlock({ id: rawId, credentialID, prfOutput, accessDuration, inactivityTimeout } = {}) {
         const id = identity(rawId);
         if (typeof credentialID !== 'string' || !credentialID) throw fail('credentialID is required.');
-        const record = await loadRecord(id);
-        const keys = new Map();
-        for (const version of record.versions) {
-            if (version.status === 'revoked' || version.status === 'retired' ||
-                (version.decryptUntil && Date.parse(version.decryptUntil) <= now())) continue;
-            const raw = await unwrapVersion(record, version, credentialID, prfOutput, 'bytes');
-            try {
-                const key = await kms.crypto.importKey(raw, {
-                    algorithm: 'aes-256-gcm', format: 'raw', extractable: false, usage: ['encrypt', 'decrypt']
-                });
-                keys.set(version.version, key);
-            } finally {
-                raw.fill(0);
+        return withActivation(id, async token => {
+            const record = await loadRecord(id);
+            const keys = new Map();
+            for (const version of record.versions) {
+                if (version.status === 'revoked' || version.status === 'retired' ||
+                    (version.decryptUntil && Date.parse(version.decryptUntil) <= now())) continue;
+                const raw = await unwrapVersion(record, version, credentialID, prfOutput, 'bytes');
+                try {
+                    const key = await kms.crypto.importKey(raw, {
+                        algorithm: 'aes-256-gcm', format: 'raw', extractable: false, usage: ['encrypt', 'decrypt']
+                    });
+                    keys.set(version.version, key);
+                } finally {
+                    raw.fill(0);
+                }
             }
-        }
-        if (!keys.has(record.currentVersion)) throw fail('The current key version has expired for decryption or is unavailable.');
-        const access = duration(accessDuration, defaultAccessDuration, 'accessDuration');
-        const idle = duration(inactivityTimeout, defaultInactivityTimeout, 'inactivityTimeout');
-        activate(id, keys, record.currentVersion, credentialID, access, idle, new Map(record.versions.map(version => [version.version, version])));
-        return Object.freeze({ ...publicMetadata(record), expiresAt: new Date(now() + access).toISOString() });
+            if (!keys.has(record.currentVersion)) throw fail('The current key version has expired for decryption or is unavailable.');
+            const access = duration(accessDuration, defaultAccessDuration, 'accessDuration');
+            const idle = duration(inactivityTimeout, defaultInactivityTimeout, 'inactivityTimeout');
+            activate(id, keys, record.currentVersion, credentialID, access, idle, new Map(record.versions.map(version => [version.version, version])), token, record.revision);
+            return Object.freeze({ ...publicMetadata(record), expiresAt: new Date(now() + access).toISOString() });
+        });
     }
 
     async function rotate({ id: rawId, credentials: credentialOutputs, accessDuration, inactivityTimeout } = {}) {
@@ -321,7 +358,15 @@ export function createClientKeyManager({
         const supplied = credentialOutputs.map(item => item?.credentialID).sort();
         if (new Set(supplied).size !== supplied.length || JSON.stringify(supplied) !== JSON.stringify(authorized))
             throw fail('Rotation requires exactly one PRF output for every authorized credential.');
+        if (!availableVersion(current)) throw fail('The current key version is no longer available for rotation.');
         const byCredential = new Map(credentialOutputs.map(item => [item.credentialID, item]));
+        // Prove each PRF result opens its existing wrapper before committing a
+        // new version. Otherwise a typo/stale result could permanently lock out
+        // that credential after the current in-memory key expires.
+        for (const credentialID of authorized) {
+            const raw = await unwrapVersion(record, current, credentialID, byCredential.get(credentialID).prfOutput, 'bytes');
+            raw.fill(0);
+        }
         const nextVersion = record.currentVersion + 1;
         const rawKey = await kms.crypto.generateKey({ algorithm: 'aes-256-gcm' });
         try {
@@ -339,23 +384,15 @@ export function createClientKeyManager({
                 revision: record.revision + 1,
                 versions: [...record.versions.map(item => ({
                     ...item,
-                    status: item.status === 'revoked' ? 'revoked' : 'historical'
+                    status: ['revoked', 'retired'].includes(item.status) ? item.status : 'historical'
                 })), {
                     version: nextVersion, format: 2, createdAt, status: 'active', wrappings
                 }]
             };
-            await saveRecord(id, record, next);
             const key = await kms.crypto.importKey(rawKey, {
                 algorithm: 'aes-256-gcm', format: 'raw', extractable: false, usage: ['encrypt', 'decrypt']
             });
-            const state = active.get(id);
-            if (state) {
-                state.keys.set(nextVersion, key);
-                state.currentVersion = nextVersion;
-                state.versionPolicies = new Map(next.versions.map(version => [version.version, version]));
-                cancel(state.timer);
-                scheduleExpiration(id, state);
-            }
+            await saveRecord(id, record, next, key);
             return publicMetadata(next);
         } finally {
             rawKey.fill(0);
@@ -367,14 +404,16 @@ export function createClientKeyManager({
         requireCAS('credential authorization');
         if (typeof credentialID !== 'string' || !credentialID) throw fail('credentialID is required.');
         const record = await loadRecord(id);
-        if (record.versions.some(version => version.status !== 'revoked' && version.wrappings.some(item => item.credentialID === credentialID)))
+        if (record.versions.some(version => availableVersion(version) && version.wrappings.some(item => item.credentialID === credentialID)))
             throw fail('Credential is already authorized for this key.');
+        if (!availableVersion(record.versions.find(version => version.version === record.currentVersion)))
+            throw fail('The current key version is no longer available for credential authorization.');
         const newInput = secretBytes(prfInput, 'PRF input');
         const newOutput = secretBytes(prfOutput, 'WebAuthn PRF result');
         const updates = [];
         try {
             for (const version of record.versions) {
-                if (version.status === 'revoked') {
+                if (!availableVersion(version)) {
                     updates.push(version);
                     continue;
                 }
@@ -404,11 +443,10 @@ export function createClientKeyManager({
             wrappings: version.wrappings.filter(item => item.credentialID !== credentialID)
         }));
         if (versions.every((version, index) => version.wrappings.length === record.versions[index].wrappings.length)) return false;
-        if (versions.some(version => version.status !== 'revoked' && version.wrappings.length === 0))
+        if (versions.some(version => availableVersion(version) && version.wrappings.length === 0))
             throw fail('Cannot revoke the last authorized credential for a key version.');
         const next = { ...record, format: 2, revision: record.revision + 1, versions };
         await saveRecord(id, record, next);
-        if (active.get(id)?.credentialID === credentialID) lock(id);
         return true;
     }
 
@@ -423,13 +461,6 @@ export function createClientKeyManager({
         if (!target || target.status === 'revoked') return false;
         const versions = record.versions.map(item => item.version === versionNumber ? { ...item, status: 'revoked' } : item);
         await saveRecord(id, record, { ...record, revision: record.revision + 1, versions });
-        const state = active.get(id);
-        if (state) {
-            state.keys.delete(versionNumber);
-            state.versionPolicies.set(versionNumber, versions.find(item => item.version === versionNumber));
-            cancel(state.timer);
-            scheduleExpiration(id, state);
-        }
         return true;
     }
 
@@ -456,12 +487,6 @@ export function createClientKeyManager({
             : item);
         const next = { ...record, revision: record.revision + 1, versions };
         await saveRecord(id, record, next);
-        const state = active.get(id);
-        if (state) {
-            state.versionPolicies.set(versionNumber, versions.find(item => item.version === versionNumber));
-            cancel(state.timer);
-            scheduleExpiration(id, state);
-        }
         return publicMetadata(next);
     }
 
@@ -479,13 +504,6 @@ export function createClientKeyManager({
         const versions = record.versions.map(item => item.version === versionNumber ? { ...item, status: 'retired' } : item);
         const next = { ...record, revision: record.revision + 1, versions };
         await saveRecord(id, record, next);
-        const state = active.get(id);
-        if (state) {
-            state.keys.delete(versionNumber);
-            state.versionPolicies.set(versionNumber, versions.find(item => item.version === versionNumber));
-            cancel(state.timer);
-            scheduleExpiration(id, state);
-        }
         return publicMetadata(next);
     }
 
@@ -500,16 +518,16 @@ export function createClientKeyManager({
         const id = identity(rawId);
         const access = duration(accessDuration, defaultAccessDuration, 'accessDuration');
         const idle = duration(inactivityTimeout, defaultInactivityTimeout, 'inactivityTimeout');
-        return kms.crypto.generateKey({ algorithm: 'aes-256-gcm' }).then(raw => kms.crypto.importKey(raw, {
-            algorithm: 'aes-256-gcm', format: 'raw', extractable: false, usage: ['encrypt', 'decrypt']
-        }).then(key => {
-            raw.fill(0);
-            activate(id, new Map([[1, key]]), 1, null, access, idle, new Map([[1, { version: 1, status: 'active' }]]));
-            return Object.freeze({ id, algorithm: 'AES-256-GCM', currentVersion: 1, expiresAt: new Date(now() + access).toISOString() });
-        }, error => {
-            raw.fill(0);
-            throw error;
-        }));
+        return withActivation(id, async token => {
+            const raw = await kms.crypto.generateKey({ algorithm: 'aes-256-gcm' });
+            try {
+                const key = await kms.crypto.importKey(raw, {
+                    algorithm: 'aes-256-gcm', format: 'raw', extractable: false, usage: ['encrypt', 'decrypt']
+                });
+                activate(id, new Map([[1, key]]), 1, null, access, idle, new Map([[1, { version: 1, status: 'active' }]]), token);
+                return Object.freeze({ id, algorithm: 'AES-256-GCM', currentVersion: 1, expiresAt: new Date(now() + access).toISOString() });
+            } finally { raw.fill(0); }
+        });
     }
 
     async function encrypt({ id: rawId, data, aad: associatedData } = {}) {
@@ -538,7 +556,8 @@ export function createClientKeyManager({
     function status({ id: rawId } = {}) {
         const id = identity(rawId);
         const state = active.get(id);
-        if (!state || now() >= Math.min(state.accessExpiresAt, state.inactivityExpiresAt)) {
+        if (!state) return Object.freeze({ id, locked: true });
+        if (now() >= Math.min(state.accessExpiresAt, state.inactivityExpiresAt)) {
             lock(id);
             return Object.freeze({ id, locked: true });
         }
@@ -560,6 +579,7 @@ export function createClientKeyManager({
     }
 
     function close() {
+        pendingActivations.clear();
         for (const id of active.keys()) lock(id);
     }
 

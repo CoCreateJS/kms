@@ -57,8 +57,9 @@ function fixture() {
     const tenant = { organizationId: 'org-a', host: 'kms.example.test' };
     const server = {
         authorize: {
-            async request(_, userId) {
-                if (userId !== 'trusted') throw new Error('denied');
+            async request(request) {
+                if (request.userId !== 'trusted') throw new Error('denied');
+                return Object.assign(request, { authorize: true });
             }
         },
         db: {

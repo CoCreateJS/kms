@@ -62,8 +62,5 @@
   "homepage": "https://CoCreateJS.com/docs/kms",
   "scripts": {
     "test": "node --test"
-  },
-  "dependencies": {
-    "@simplewebauthn/server": "^13.3.3"
   }
 }

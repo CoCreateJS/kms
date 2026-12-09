@@ -1,3 +1,5 @@
+import { encoding } from '../core/index.js';
+
 const copyBytes = value => value == null ? null : new Uint8Array(value.slice ? value.slice(0) : value);
 
 function prfResults(credential) {
@@ -39,25 +41,11 @@ function serializeCredential(credential, ceremony) {
     return json;
 }
 
-function toBase64Url(value) {
-    if (typeof value === 'string') return value;
-    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += 8192)
-        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-    return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/g, '');
-}
-
-function decodeBase64Url(value) {
-    if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value) || value.length % 4 === 1)
-        throw new TypeError('credentialID must be canonical base64url.');
-    const base64 = value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - value.length % 4) % 4);
-    const decoded = Uint8Array.from(atob(base64), character => character.charCodeAt(0));
-    if (toBase64Url(decoded) !== value) throw new TypeError('credentialID must be canonical base64url.');
-    return decoded;
-}
+const toBase64Url = value => typeof value === 'string' ? value : encoding.base64urlEncode(value);
+const decodeBase64Url = encoding.base64urlDecode;
 
 const bufferSource = value => typeof value === 'string' ? decodeBase64Url(value) : value;
+const jsonDescriptors = values => values == null || values.every(value => typeof value.id === 'string');
 function creationOptions(value) {
     return {
         ...value,
@@ -83,23 +71,25 @@ function withPRF(publicKey, input) {
 export function createWebAuthn({ credentials = globalThis.navigator?.credentials, PublicKeyCredential = globalThis.PublicKeyCredential, crypto = globalThis.crypto } = {}) {
     const available = () => !!(credentials?.create && credentials?.get && PublicKeyCredential) && globalThis.isSecureContext !== false;
 
-    async function register({ publicKey, prf, signal } = {}) {
+    async function register({ publicKey, prf, signal, requirePRF = false } = {}) {
         if (!available()) throw new Error('WebAuthn is unavailable in this browser context.');
         if (!publicKey || typeof publicKey !== 'object') throw new TypeError('publicKey creation options are required.');
-        const converted = creationOptions(publicKey);
+        const converted = typeof PublicKeyCredential.parseCreationOptionsFromJSON === 'function' && typeof publicKey.challenge === 'string' && typeof publicKey.user?.id === 'string' && jsonDescriptors(publicKey.excludeCredentials)
+            ? PublicKeyCredential.parseCreationOptionsFromJSON(publicKey) : creationOptions(publicKey);
         const selection = { ...converted.authenticatorSelection, userVerification: 'required' };
         const credential = await credentials.create({ publicKey: withPRF({ ...converted, authenticatorSelection: selection }, prf), signal });
         if (!credential) throw new Error('WebAuthn credential creation was cancelled.');
-        return {
-            credential: serializeCredential(credential, 'create'),
-            prf: prfResults(credential)
-        };
+        const prfOutput = prfResults(credential);
+        if (requirePRF && !prfOutput.first)
+            throw new Error('This credential or browser did not return a WebAuthn PRF result required by policy.');
+        return { credential: serializeCredential(credential, 'create'), prf: prfOutput };
     }
 
     async function authenticate({ publicKey, prf, signal, requirePRF = false } = {}) {
         if (!available()) throw new Error('WebAuthn is unavailable in this browser context.');
         if (!publicKey || typeof publicKey !== 'object') throw new TypeError('publicKey request options are required.');
-        const converted = requestOptions(publicKey);
+        const converted = typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function' && typeof publicKey.challenge === 'string' && jsonDescriptors(publicKey.allowCredentials)
+            ? PublicKeyCredential.parseRequestOptionsFromJSON(publicKey) : requestOptions(publicKey);
         const credential = await credentials.get({
             publicKey: withPRF({ ...converted, userVerification: 'required' }, prf),
             signal
@@ -130,6 +120,7 @@ export function createWebAuthn({ credentials = globalThis.navigator?.credentials
             extensions: { prf: { eval: { first: input } } }
         }, signal });
         if (!assertion) throw new Error('WebAuthn local PRF evaluation was cancelled.');
+        if (assertion.id !== credentialID) throw new Error('The browser returned a different credential for local PRF evaluation.');
         const output = prfResults(assertion);
         if (!output.first) throw new Error('This credential or browser did not return a WebAuthn PRF result.');
         return Object.freeze({ credentialID: assertion.id, prfOutput: output.first });

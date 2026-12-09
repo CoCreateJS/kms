@@ -18,6 +18,16 @@ function safeEnvelope(envelope) {
     return { algorithm, iv, ciphertext, tag };
 }
 
+function versionAvailable(version) {
+    if (version.status != null && !['active', 'historical', 'retired', 'revoked'].includes(version.status))
+        throw fail('Client key version has an unsupported status.');
+    if (version.decryptUntil != null && !Number.isFinite(Date.parse(version.decryptUntil)))
+        throw fail('Client key version has an invalid decryptUntil deadline.');
+    return !['retired', 'revoked'].includes(version.status) &&
+        (version.decryptUntil == null || Date.parse(version.decryptUntil) > Date.now());
+}
+const inactive = value => value === true || (typeof value === 'string' && value.length > 0) || !!value?.on;
+
 /** Authorize, verify an assertion, advance its counter, and return only its wrapped key. */
 export function createClientKeyAccessServer({ webauthn, credentials, keys, authorize } = {}) {
     if (typeof webauthn?.verifyAuthentication !== 'function') throw fail('A configured WebAuthn server is required.');
@@ -29,8 +39,8 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
     async function authorizedCredential(context, keyId, credentialID) {
         await authorize({ api: 'kms', execute: 'kms.clientKey.acquire', key: keyId, ...context });
         const credential = await credentials.get({ credentialID, ...context });
-        const revoked = credential?.revoked === true || !!credential?.revoked?.on;
-        const deleted = credential?.deleted === true || !!credential?.deleted?.on;
+        const revoked = inactive(credential?.revoked);
+        const deleted = inactive(credential?.deleted);
         if (!credential || credential.id !== credentialID || credential.userId !== context.userId ||
             credential.organizationId !== context.organizationId || credential.host?.toLowerCase() !== context.host ||
             revoked || deleted)
@@ -53,8 +63,7 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
                 : null;
         if (!version || !Array.isArray(version.wrappings))
             throw fail('No supported current client key version exists for this tenant.');
-        if (version.status === 'revoked' || version.status === 'retired' ||
-            (version.decryptUntil && Date.parse(version.decryptUntil) <= Date.now()))
+        if (!versionAvailable(version) || (version.status != null && version.status !== 'active'))
             throw fail('The current client key version is no longer available.');
         const wrapper = version.wrappings.find(item => item.credentialID === credentialID);
         if (!wrapper || typeof wrapper.prfInput !== 'string' || typeof wrapper.salt !== 'string' || !wrapper.envelope || typeof wrapper.envelope !== 'object')
@@ -84,6 +93,8 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
             throw fail('A challenge and WebAuthn authentication response are required.');
 
         const credential = await authorizedCredential(context, keyId, credentialID);
+        // Adapters may return a shared object that changes while crypto awaits.
+        const expectedCounter = credential.counter;
         const challengeContext = { action: 'kms.clientKey.acquire', keyId, credentialID, userId: context.userId };
 
         const verified = await webauthn.verifyAuthentication({
@@ -94,17 +105,20 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
             credential: {
                 id: credential.id,
                 publicKey: credential.publicKey,
-                counter: credential.counter,
-                transports: credential.transports
+                counter: expectedCounter,
+                transports: credential.transports,
+                credentialDeviceType: credential.credentialDeviceType,
+                userID: credential.userID
             }
         });
+        if (verified?.userVerified !== true) throw fail('The assertion did not verify the user.');
         if (verified.credentialID !== credentialID)
             throw fail('The verified assertion used a different credential.');
 
         const counterUpdated = await credentials.compareAndSetCounter({
             credentialID,
             ...context,
-            expectedCounter: credential.counter,
+            expectedCounter,
             nextCounter: verified.newCounter
         });
         if (!counterUpdated) throw fail('Credential state changed during verification; retry with a new challenge.');
@@ -135,8 +149,7 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
                 encryptUntil: version.encryptUntil ?? null,
                 decryptUntil: version.decryptUntil ?? null
             };
-            if (version.status === 'revoked' || version.status === 'retired' ||
-                (version.decryptUntil && Date.parse(version.decryptUntil) <= Date.now()))
+            if (!versionAvailable(version))
                 return { ...metadata, wrappings: [] };
             const selected = version.wrappings.find(item => item.credentialID === credentialID);
             if (!selected) throw fail(`Credential does not have a wrapper for historical version ${version.version}.`);

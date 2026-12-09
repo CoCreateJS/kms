@@ -90,3 +90,58 @@ test('local PRF evaluation creates a fresh challenge and returns only client sec
     assert.equal(Object.hasOwn(result, 'credential'), false);
     assert.equal(result.prfOutput.byteLength, 32);
 });
+
+test('browser helpers prefer native JSON option parsing and still require user verification', async () => {
+    const calls = [];
+    class NativeCredential {
+        static parseCreationOptionsFromJSON(value) {
+            calls.push(['create', value]);
+            return { ...value, challenge: buffer([1]), user: { ...value.user, id: buffer([2]) } };
+        }
+        static parseRequestOptionsFromJSON(value) {
+            calls.push(['get', value]);
+            return { ...value, challenge: buffer([1]) };
+        }
+    }
+    const api = createWebAuthn({ PublicKeyCredential: NativeCredential, credentials: {
+        async create(value) { assert.equal(value.publicKey.authenticatorSelection.userVerification, 'required'); return credential({ ceremony: 'create' }); },
+        async get(value) { assert.equal(value.publicKey.userVerification, 'required'); return credential(); }
+    } });
+    await api.register({ publicKey: { challenge: 'AQ', user: { id: 'Ag' } } });
+    await api.authenticate({ publicKey: { challenge: 'AQ' } });
+    assert.deepEqual(calls.map(([kind]) => kind), ['create', 'get']);
+});
+
+test('registration can require PRF output before creating a protected KMS key', async () => {
+    const api = createWebAuthn({ PublicKeyCredential: class {}, credentials: {
+        create: async () => credential({ ceremony: 'create' }), get() {}
+    } });
+    await assert.rejects(() => api.register({ publicKey: { challenge: 'AQ', user: { id: 'Ag' } }, requirePRF: true }), /did not return a WebAuthn PRF result/);
+});
+
+test('local unlock rejects a browser response for another credential', async () => {
+    const api = createWebAuthn({ PublicKeyCredential: class {}, crypto: webcrypto, credentials: {
+        create() {}, get: async () => credential({ prf: { prf: { results: { first: buffer(new Uint8Array(32)) } } } })
+    } });
+    await assert.rejects(() => api.deriveLocalPRF({ rpID: 'example.test', credentialID: 'AQ', prfInput: new Uint8Array(32) }), /different credential/);
+});
+
+test('mixed binary and JSON options retain compatibility when native parsers exist', async () => {
+    const api = createWebAuthn({ PublicKeyCredential: class {
+        static parseCreationOptionsFromJSON() { throw new Error('must use binary-compatible fallback'); }
+        static parseRequestOptionsFromJSON() { throw new Error('must use binary-compatible fallback'); }
+    }, credentials: {
+        async create({ publicKey }) {
+            assert.deepEqual([...new Uint8Array(publicKey.challenge)], [1]);
+            assert.deepEqual([...publicKey.excludeCredentials[0].id], [9, 10]);
+            return credential({ ceremony: 'create' });
+        },
+        async get({ publicKey }) {
+            assert.deepEqual([...new Uint8Array(publicKey.challenge)], [1]);
+            assert.deepEqual([...publicKey.allowCredentials[0].id], [9, 10]);
+            return credential();
+        }
+    } });
+    await api.register({ publicKey: { challenge: 'AQ', user: { id: 'Ag' }, excludeCredentials: [{ type: 'public-key', id: new Uint8Array([9, 10]) }] } });
+    await api.authenticate({ publicKey: { challenge: 'AQ', allowCredentials: [{ type: 'public-key', id: new Uint8Array([9, 10]) }] } });
+});

@@ -180,3 +180,61 @@ test('acquired wrapper unlocks the same client-owned key without sending plainte
         client?.close();
     }
 });
+
+test('acquisition rejects revoked credential representations and invalid version policies', async t => {
+    const cases = [
+        ['revoked actor', { revoked: 'admin' }, null, /inactive/],
+        ['deleted date', { deleted: '2026-01-01T00:00:00Z' }, null, /inactive/],
+        ['legacy revocation', { revoked: { on: '2026-01-01' } }, null, /inactive/],
+        ['invalid deadline', {}, { status: 'active', decryptUntil: 'invalid' }, /invalid decryptUntil/],
+        ['unknown status', {}, { status: 'unknown' }, /unsupported status/],
+        ['historical current version', {}, { status: 'historical' }, /no longer available/],
+        ['retired version', {}, { status: 'retired' }, /no longer available/]
+    ];
+    for (const [name, flags, version, error] of cases) await t.test(name, async () => {
+        const server = createClientKeyAccessServer({ authorize: async () => {},
+            webauthn: { verifyAuthentication: async () => ({ credentialID: 'cred-a', userVerified: true, newCounter: 1 }) },
+            credentials: { get: async () => ({ id: 'cred-a', ...context, publicKey: new Uint8Array([1]), counter: 0, ...flags }),
+                compareAndSetCounter: async () => true },
+            keys: { get: async () => version ? { ...baseRecord, format: 2, currentVersion: 1,
+                versions: [{ version: 1, format: 2, wrappings: baseRecord.wrappings, ...version }] } : baseRecord }
+        });
+        await assert.rejects(() => server.acquire({ ...context, keyId: baseRecord.id, credentialID: 'cred-a', challenge: 'challenge', response: {} }), error);
+    });
+});
+
+test('acquisition snapshots counters before asynchronous verification even with a shared adapter record', async () => {
+    const credential = { id: 'cred-a', ...context, publicKey: new Uint8Array([1]), counter: 4 };
+    let keyReads = 0;
+    const server = createClientKeyAccessServer({ authorize: async () => {},
+        credentials: { get: async () => credential,
+            compareAndSetCounter: async ({ expectedCounter, nextCounter }) => {
+                if (credential.counter !== expectedCounter) return false;
+                credential.counter = nextCounter; return true;
+            } },
+        webauthn: { verifyAuthentication: async () => {
+            credential.counter = 5; // A concurrent successful assertion advanced it.
+            return { credentialID: credential.id, userVerified: true, newCounter: 5 };
+        } }, keys: { get: async () => { keyReads++; return baseRecord; } }
+    });
+    await assert.rejects(() => server.acquire({ ...context, keyId: baseRecord.id, credentialID: 'cred-a', challenge: 'challenge', response: {} }), /Credential state changed/);
+    assert.equal(keyReads, 0);
+});
+
+test('revocation or wrapper removal during verification prevents acquisition', async t => {
+    for (const change of ['credential revoked', 'wrapper removed']) await t.test(change, async () => {
+        const credential = { id: 'cred-a', ...context, publicKey: new Uint8Array([1]), counter: 0 };
+        const record = structuredClone(baseRecord);
+        const server = createClientKeyAccessServer({ authorize: async () => {},
+            credentials: { get: async () => credential,
+                compareAndSetCounter: async () => !credential.revoked },
+            webauthn: { verifyAuthentication: async () => {
+                if (change === 'credential revoked') credential.revoked = true;
+                else record.wrappings = [];
+                return { credentialID: 'cred-a', userVerified: true, newCounter: 1 };
+            } }, keys: { get: async () => record }
+        });
+        await assert.rejects(() => server.acquire({ ...context, keyId: record.id, credentialID: 'cred-a', challenge: 'challenge', response: {} }),
+            change === 'credential revoked' ? /Credential state changed/ : /not authorized to unwrap/);
+    });
+});

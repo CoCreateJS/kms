@@ -1,19 +1,21 @@
+import { randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
-    generateAuthenticationOptions,
-    generateRegistrationOptions,
-    verifyAuthenticationResponse,
-    verifyRegistrationResponse
-} from '@simplewebauthn/server';
+    algorithms, encode, decode, clientData, authenticatorData,
+    registrationData, verifySignature
+} from './webauthn-protocol.js';
 
 const fail = message => new Error(`[CoCreateKMS:WebAuthn] ${message}`);
-const canonical = value => value && typeof value === 'object'
-    ? Array.isArray(value) ? value.map(canonical) : Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))
-    : value;
-const contextKey = value => value == null ? null : JSON.stringify(canonical(value));
+const sameContext = (a, b) => isDeepStrictEqual(a ?? null, b ?? null);
 const tenantScope = ({ organizationId, host } = {}) => {
     if (typeof organizationId !== 'string' || !organizationId || typeof host !== 'string' || !host)
         throw fail('Trusted organizationId and host are required.');
     return { organizationId, host: host.toLowerCase() };
+};
+const userScope = context => {
+    if (context.userId == null) return null;
+    if (typeof context.userId !== 'string' || !context.userId.trim()) throw fail('Trusted userId must be a non-empty string.');
+    return context.userId;
 };
 const validRP = rp => {
     if (!rp || typeof rp.rpID !== 'string' || !rp.rpID || typeof rp.rpName !== 'string' || !rp.rpName ||
@@ -26,9 +28,20 @@ const validRP = rp => {
         try { url = new URL(origin); } catch { throw fail('expectedOrigin values must be valid origins.'); }
         if (url.origin !== origin || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))))
             throw fail('expectedOrigin must be an HTTPS origin (HTTP localhost is allowed for development).');
+        if (url.hostname !== rp.rpID && !url.hostname.endsWith(`.${rp.rpID}`))
+            throw fail('expectedOrigin must belong to rpID.');
     }
     return rp;
 };
+
+function descriptors(values) {
+    if (!Array.isArray(values)) throw fail('Credential descriptors must be an array.');
+    return values.map(value => {
+        const id = decode(value?.id, 'credential descriptor ID');
+        if (id.length > 1023) throw fail('Credential descriptor ID is too long.');
+        return { id: value.id, type: 'public-key', ...(value.transports ? { transports: [...value.transports] } : {}) };
+    });
+}
 
 /**
  * Create relying-party ceremony helpers. Challenge storage is injected so the
@@ -50,10 +63,12 @@ export function createWebAuthnServer({ resolveRP, challengeStore, timeout = 60_0
             ceremony,
             challenge: options.challenge,
             scope,
+            userId: userScope(context),
             expiresAt,
             rpID: rp.rpID,
             expectedOrigin: rp.expectedOrigin,
-            challengeContext: challengeContext ?? null
+            challengeContext: challengeContext ?? null,
+            ...(ceremony === 'registration' ? { algorithms: options.pubKeyCredParams.map(item => item.alg), userID: options.user.id, excludedCredentialIDs: options.excludeCredentials.map(item => item.id) } : { credentialIDs: options.allowCredentials?.map(item => item.id) ?? [] })
         });
         return options;
     }
@@ -67,7 +82,9 @@ export function createWebAuthnServer({ resolveRP, challengeStore, timeout = 60_0
         if (entry.ceremony !== ceremony || entry.challenge !== challenge ||
             entry.scope?.organizationId !== scope.organizationId || entry.scope?.host?.toLowerCase() !== scope.host)
             throw fail('Challenge storage returned a mismatched ceremony or tenant scope.');
-        if (contextKey(entry.challengeContext) !== contextKey(challengeContext))
+        if (!Object.hasOwn(entry, 'userId') || entry.userId !== userScope(context))
+            throw fail('Challenge user does not match this ceremony request.');
+        if (!sameContext(entry.challengeContext, challengeContext))
             throw fail('Challenge purpose does not match this ceremony request.');
         if (!Number.isFinite(Date.parse(entry.expiresAt)) || Date.parse(entry.expiresAt) <= now())
             throw fail('Challenge storage returned an expired or invalid challenge.');
@@ -76,43 +93,62 @@ export function createWebAuthnServer({ resolveRP, challengeStore, timeout = 60_0
 
     async function registrationOptions({ ...context } = {}, options = {}) {
         const { challengeContext, ...registration } = options;
-        return issue('registration', context, rp => generateRegistrationOptions({
-            rpName: rp.rpName,
-            rpID: rp.rpID,
-            userName: registration.userName,
-            userID: registration.userID,
-            userDisplayName: registration.userDisplayName,
+        if (registration.attestationType != null && registration.attestationType !== 'none')
+            throw fail('Only none attestation is supported by KMS.');
+        const offered = registration.supportedAlgorithmIDs ?? algorithms;
+        if (!Array.isArray(offered) || !offered.length || offered.some(alg => !algorithms.includes(alg)))
+            throw fail('Supported credential algorithms are ES256, RS256 and Ed25519.');
+        const userID = registration.userID ?? randomBytes(32);
+        if (!(userID instanceof Uint8Array) || !userID.length || userID.length > 64)
+            throw fail('userID must contain between 1 and 64 bytes.');
+        if (typeof registration.userName !== 'string' || !registration.userName)
+            throw fail('userName is required.');
+        return issue('registration', context, rp => ({
+            challenge: encode(randomBytes(32)),
+            rp: { name: rp.rpName, id: rp.rpID },
+            user: { id: encode(userID), name: registration.userName, displayName: registration.userDisplayName ?? registration.userName },
+            pubKeyCredParams: [...new Set(offered)].map(alg => ({ type: 'public-key', alg })),
             timeout,
-            attestationType: registration.attestationType ?? 'none',
-            excludeCredentials: registration.excludeCredentials ?? [],
-            authenticatorSelection: { ...registration.authenticatorSelection, userVerification: 'required' },
-            extensions: registration.extensions,
-            supportedAlgorithmIDs: registration.supportedAlgorithmIDs
+            attestation: 'none',
+            excludeCredentials: descriptors(registration.excludeCredentials ?? []),
+            authenticatorSelection: { residentKey: 'preferred', ...registration.authenticatorSelection, userVerification: 'required' },
+            extensions: registration.extensions
         }), challengeContext);
     }
 
     async function verifyRegistration(input = {}) {
         const { challenge, response, challengeContext, ...context } = input;
         const entry = await consume('registration', context, challenge, challengeContext);
-        const result = await verifyRegistrationResponse({
-            response,
-            expectedChallenge: challenge,
-            expectedOrigin: entry.expectedOrigin,
-            expectedRPID: entry.rpID,
-            requireUserPresence: true,
-            requireUserVerification: true
-        });
-        if (!result.verified) throw fail('Registration response could not be verified.');
-        return result.registrationInfo;
+        if (!Array.isArray(entry.algorithms) || !entry.algorithms.length || !Array.isArray(entry.excludedCredentialIDs) || typeof entry.userID !== 'string')
+            throw fail('Challenge storage did not preserve the registration policy.');
+        const client = clientData(response, 'webauthn.create', challenge, entry.expectedOrigin);
+        const data = registrationData(response, entry.rpID, entry.algorithms);
+        if (entry.excludedCredentialIDs?.includes(data.credentialID))
+            throw fail('Credential was excluded from this registration ceremony.');
+        return {
+            fmt: data.fmt,
+            aaguid: data.aaguid,
+            credentialType: 'public-key',
+            credential: { id: data.credentialID, publicKey: data.publicKey, counter: data.counter, transports: response.response.transports,
+                userID: entry.userID, credentialDeviceType: data.credentialDeviceType },
+            attestationObject: data.attestationObject,
+            userVerified: true,
+            credentialDeviceType: data.credentialDeviceType,
+            credentialBackedUp: data.credentialBackedUp,
+            origin: client.origin,
+            rpID: entry.rpID,
+            authenticatorExtensionResults: data.authenticatorExtensionResults
+        };
     }
 
     async function authenticationOptions({ ...context } = {}, options = {}) {
         const { challengeContext, ...authentication } = options;
-        return issue('authentication', context, rp => generateAuthenticationOptions({
-            rpID: rp.rpID,
+        return issue('authentication', context, rp => ({
+            challenge: encode(randomBytes(32)),
+            rpId: rp.rpID,
             timeout,
             userVerification: 'required',
-            allowCredentials: authentication.allowCredentials,
+            allowCredentials: authentication.allowCredentials == null ? undefined : descriptors(authentication.allowCredentials),
             extensions: authentication.extensions
         }), challengeContext);
     }
@@ -121,19 +157,38 @@ export function createWebAuthnServer({ resolveRP, challengeStore, timeout = 60_0
         const { challenge, response, credential, challengeContext, ...context } = input;
         const entry = await consume('authentication', context, challenge, challengeContext);
         if (!credential || typeof credential.id !== 'string' || !(credential.publicKey instanceof Uint8Array) ||
-            !Number.isSafeInteger(credential.counter))
+            !Number.isSafeInteger(credential.counter) || credential.counter < 0 || credential.counter > 0xffffffff)
             throw fail('A stored credential with id, publicKey bytes, and counter is required.');
-        const result = await verifyAuthenticationResponse({
-            response,
-            expectedChallenge: challenge,
-            expectedOrigin: entry.expectedOrigin,
-            expectedRPID: entry.rpID,
-            credential,
-            requireUserVerification: true
-        });
-        if (!result.verified || !result.authenticationInfo.userVerified)
-            throw fail('Authentication response or user verification failed.');
-        return result.authenticationInfo;
+        if (!Array.isArray(entry.credentialIDs)) throw fail('Challenge storage did not preserve the authentication policy.');
+        const client = clientData(response, 'webauthn.get', challenge, entry.expectedOrigin);
+        if (response.id !== credential.id || (entry.credentialIDs?.length && !entry.credentialIDs.includes(response.id)))
+            throw fail('Authentication credential does not match the stored or allowed credential.');
+        // For a user-bound ceremony the host can supply the registered user handle.
+        const userHandle = response.response.userHandle;
+        if (!entry.credentialIDs.length && entry.userId == null && (userHandle == null || credential.userID === undefined))
+            throw fail('Discoverable authentication requires the registered user handle and a matching response userHandle.');
+        if (userHandle != null) {
+            decode(userHandle, 'user handle');
+            if (credential.userID !== undefined && userHandle !== (typeof credential.userID === 'string' ? credential.userID : encode(credential.userID)))
+                throw fail('Authentication user handle does not match.');
+        }
+        const authBytes = decode(response.response.authenticatorData, 'authenticatorData');
+        const data = authenticatorData(authBytes, entry.rpID);
+        if (credential.credentialDeviceType !== undefined && credential.credentialDeviceType !== data.credentialDeviceType)
+            throw fail('Credential backup eligibility changed.');
+        if ((data.counter || credential.counter) && data.counter <= credential.counter)
+            throw fail('Authenticator signature counter did not advance.');
+        verifySignature(credential.publicKey, decode(response.response.signature, 'signature'), authBytes, client.bytes);
+        return {
+            credentialID: credential.id,
+            newCounter: data.counter,
+            userVerified: true,
+            credentialDeviceType: data.credentialDeviceType,
+            credentialBackedUp: data.credentialBackedUp,
+            origin: client.origin,
+            rpID: entry.rpID,
+            authenticatorExtensionResults: data.authenticatorExtensionResults
+        };
     }
 
     return Object.freeze({ registrationOptions, verifyRegistration, authenticationOptions, verifyAuthentication });

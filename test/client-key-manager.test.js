@@ -238,3 +238,201 @@ test('historical versions retire only after their decrypt grace deadline', async
         manager.close();
     }
 });
+
+test('rotation validates every existing PRF wrapper before changing a key lineage', async () => {
+    const storage = memoryStore(), manager = createClientKeyManager({ storage, webcrypto });
+    try {
+        await manager.createProtected({ id: 'rotate-proof', credentialID: 'cred-a', prfInput: prfInputA, prfOutput: prfA });
+        await manager.authorizeCredential({ id: 'rotate-proof', sourceCredentialID: 'cred-a', sourcePRFOutput: prfA,
+            credentialID: 'cred-b', prfInput: prfInputB, prfOutput: prfB });
+        const before = structuredClone(storage.records.get('rotate-proof'));
+        await assert.rejects(() => manager.rotate({ id: 'rotate-proof', credentials: [
+            { credentialID: 'cred-a', prfOutput: prfA }, { credentialID: 'cred-b', prfOutput: prfA }
+        ] }));
+        assert.deepEqual(storage.records.get('rotate-proof'), before);
+        assert.equal(manager.status({ id: 'rotate-proof' }).currentVersion, 1);
+        await manager.rotate({ id: 'rotate-proof', credentials: [
+            { credentialID: 'cred-a', prfOutput: prfA }, { credentialID: 'cred-b', prfOutput: prfB }
+        ] });
+        const encrypted = await manager.encrypt({ id: 'rotate-proof', data: 'rotated' });
+        manager.lock('rotate-proof');
+        await manager.unlock({ id: 'rotate-proof', credentialID: 'cred-b', prfOutput: prfB });
+        assert.equal(new TextDecoder().decode(await manager.decrypt({ id: 'rotate-proof', envelope: encrypted })), 'rotated');
+    } finally { manager.close(); }
+});
+
+test('rotation preserves retired versions and recovery wraps only usable versions', async () => {
+    let time = 100_000;
+    const storage = memoryStore(), manager = createClientKeyManager({ storage, webcrypto, now: () => time,
+        schedule: () => 1, cancel: () => {} });
+    const id = 'retired-recovery';
+    try {
+        await manager.createProtected({ id, credentialID: 'cred-a', prfInput: prfInputA, prfOutput: prfA });
+        await manager.rotate({ id, credentials: [{ credentialID: 'cred-a', prfOutput: prfA }] });
+        await manager.setVersionExpiration({ id, version: 1, decryptUntil: new Date(time + 10).toISOString() });
+        time += 10;
+        await manager.retireVersion({ id, version: 1 });
+        await manager.rotate({ id, credentials: [{ credentialID: 'cred-a', prfOutput: prfA }] });
+        assert.equal(storage.records.get(id).versions[0].status, 'retired');
+        await assert.rejects(() => manager.setVersionExpiration({ id, version: 1, decryptUntil: null }), /cannot be reactivated/);
+        await manager.setVersionExpiration({ id, version: 2, decryptUntil: new Date(time).toISOString() });
+        await manager.authorizeCredential({ id, sourceCredentialID: 'cred-a', sourcePRFOutput: prfA,
+            credentialID: 'cred-b', prfInput: prfInputB, prfOutput: prfB });
+        assert.deepEqual(storage.records.get(id).versions.map(version => version.wrappings.map(wrapper => wrapper.credentialID)),
+            [['cred-a'], ['cred-a'], ['cred-a', 'cred-b']]);
+        await manager.revokeCredential({ id, credentialID: 'cred-a' });
+        manager.lock(id);
+        await manager.unlock({ id, credentialID: 'cred-b', prfOutput: prfB });
+        assert.deepEqual(manager.status({ id }).availableVersions, [3]);
+        await manager.setVersionExpiration({ id, version: 3, decryptUntil: new Date(time).toISOString() });
+        const before = structuredClone(storage.records.get(id));
+        await assert.rejects(() => manager.rotate({ id, credentials: [{ credentialID: 'cred-b', prfOutput: prfB }] }), /no longer available/);
+        await assert.rejects(() => manager.authorizeCredential({ id, sourceCredentialID: 'cred-b', sourcePRFOutput: prfB,
+            credentialID: 'cred-c', prfInput: prfInputA, prfOutput: prfA }), /no longer available/);
+        assert.deepEqual(storage.records.get(id), before);
+    } finally { manager.close(); }
+});
+
+test('protected creation requires atomic storage and concurrent creators cannot overwrite keys', async () => {
+    let writes = 0;
+    const unsafe = createClientKeyManager({ webcrypto, storage: { get: async () => null, set: async () => { writes++; } } });
+    const input = { id: 'atomic-key', credentialID: 'cred-a', prfInput: prfInputA, prfOutput: prfA };
+    await assert.rejects(() => unsafe.createProtected(input), /Atomic storage/);
+    assert.equal(writes, 0);
+    unsafe.close();
+    const storage = memoryStore();
+    const a = createClientKeyManager({ storage, webcrypto }), b = createClientKeyManager({ storage, webcrypto });
+    try {
+        const results = await Promise.allSettled([a.createProtected(input), b.createProtected(input)]);
+        assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+        assert.equal(results.filter(result => result.status === 'rejected').length, 1);
+        const winner = results[0].status === 'fulfilled' ? a : b;
+        const encrypted = await winner.encrypt({ id: input.id, data: 'winner' });
+        winner.lock(input.id);
+        await winner.unlock({ id: input.id, credentialID: input.credentialID, prfOutput: prfA });
+        assert.equal(new TextDecoder().decode(await winner.decrypt({ id: input.id, envelope: encrypted })), 'winner');
+    } finally { a.close(); b.close(); }
+});
+
+const deferred = () => {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+};
+
+test('lock and close cancel pending activation without status observations canceling unlock', async () => {
+    const storage = memoryStore(), manager = createClientKeyManager({ storage, webcrypto });
+    const id = 'pending-key';
+    try {
+        await manager.createProtected({ id, credentialID: 'cred-a', prfInput: prfInputA, prfOutput: prfA });
+        manager.lock(id);
+        const get = storage.get;
+        for (const action of ['lock', 'close']) {
+            const started = deferred(), release = deferred();
+            storage.get = async key => { const snapshot = structuredClone(await get(key)); started.resolve(); await release.promise; return snapshot; };
+            const unlocking = manager.unlock({ id, credentialID: 'cred-a', prfOutput: prfA });
+            const rejected = assert.rejects(unlocking, /activation was canceled/);
+            await started.promise;
+            assert.equal(manager.status({ id }).locked, true);
+            if (action === 'lock') manager.lock(id); else manager.close();
+            release.resolve();
+            await rejected;
+            assert.equal(manager.status({ id }).locked, true);
+        }
+        storage.get = get;
+        const unlocking = manager.unlock({ id, credentialID: 'cred-a', prfOutput: prfA });
+        assert.equal(manager.status({ id }).locked, true);
+        await unlocking;
+        assert.equal(manager.status({ id }).locked, false);
+        const memory = manager.createMemory({ id: 'pending-memory' });
+        const canceledMemory = assert.rejects(memory, /activation was canceled/);
+        manager.close();
+        await canceledMemory;
+        assert.equal(manager.status({ id: 'pending-memory' }).locked, true);
+    } finally { manager.close(); }
+});
+
+test('newer unlocks and policy changes invalidate an older in-flight unlock', async () => {
+    const storage = memoryStore(), manager = createClientKeyManager({ storage, webcrypto });
+    const id = 'superseded-unlock';
+    try {
+        await manager.createProtected({ id, credentialID: 'cred-a', prfInput: prfInputA, prfOutput: prfA });
+        await manager.authorizeCredential({ id, sourceCredentialID: 'cred-a', sourcePRFOutput: prfA,
+            credentialID: 'cred-b', prfInput: prfInputB, prfOutput: prfB });
+        manager.lock(id);
+        const get = storage.get;
+        for (const action of ['newer unlock', 'policy change']) {
+            const started = deferred(), release = deferred(); let first = true;
+            storage.get = async key => {
+                const snapshot = structuredClone(await get(key));
+                if (first) { first = false; started.resolve(); await release.promise; }
+                return snapshot;
+            };
+            const stale = manager.unlock({ id, credentialID: 'cred-a', prfOutput: prfA });
+            const canceled = assert.rejects(stale, /activation was canceled/);
+            await started.promise;
+            if (action === 'newer unlock') await manager.unlock({ id, credentialID: 'cred-b', prfOutput: prfB });
+            else await manager.setVersionExpiration({ id, version: 1, encryptUntil: '2000-01-01T00:00:00Z' });
+            release.resolve(); await canceled;
+            if (action === 'newer unlock') assert.equal(manager.status({ id }).credentialID, 'cred-b');
+            else await assert.rejects(() => manager.encrypt({ id, data: 'blocked' }), /no longer allowed/);
+        }
+    } finally { manager.close(); }
+});
+
+test('delayed successful storage responses cannot undo a newer in-memory revocation', async () => {
+    const storage = memoryStore(), manager = createClientKeyManager({ storage, webcrypto });
+    const id = 'ordered-policy';
+    try {
+        await manager.createProtected({ id, credentialID: 'cred-a', prfInput: prfInputA, prfOutput: prfA });
+        const encrypted = await manager.encrypt({ id, data: 'old version' });
+        await manager.rotate({ id, credentials: [{ credentialID: 'cred-a', prfOutput: prfA }] });
+        const originalCAS = storage.compareAndSet, committed = deferred(), release = deferred(); let first = true;
+        storage.compareAndSet = async (...args) => {
+            const saved = await originalCAS(...args);
+            if (first) { first = false; committed.resolve(); await release.promise; }
+            return saved;
+        };
+        const oldWrite = manager.setVersionExpiration({ id, version: 1, decryptUntil: '2099-01-01T00:00:00Z' });
+        await committed.promise;
+        await manager.revokeVersion({ id, version: 1 });
+        release.resolve(); await oldWrite;
+        assert.equal(manager.status({ id }).versions.find(version => version.version === 1).status, 'revoked');
+        await assert.rejects(() => manager.decrypt({ id, envelope: encrypted }), /revoked/);
+    } finally { manager.close(); }
+});
+
+test('expired historical versions do not cause repeated one-millisecond timers', async () => {
+    let time = 1000, callback, delay;
+    const storage = memoryStore(), manager = createClientKeyManager({ storage, webcrypto, now: () => time,
+        defaultAccessDuration: 1000, defaultInactivityTimeout: 1000,
+        schedule: (fn, ms) => { callback = fn; delay = ms; return 1; }, cancel: () => {} });
+    try {
+        const id = 'timer-policy';
+        await manager.createProtected({ id, credentialID: 'cred-a', prfInput: prfInputA, prfOutput: prfA });
+        await manager.rotate({ id, credentials: [{ credentialID: 'cred-a', prfOutput: prfA }] });
+        await manager.setVersionExpiration({ id, version: 1, decryptUntil: new Date(1010).toISOString() });
+        assert.equal(delay, 10);
+        time = 1010; callback();
+        assert.equal(delay, 990);
+        assert.deepEqual(manager.status({ id }).availableVersions, [2]);
+    } finally { manager.close(); }
+});
+
+test('locking during protected creation prevents activation without erasing its committed wrapper', async () => {
+    const storage = memoryStore(), manager = createClientKeyManager({ storage, webcrypto });
+    const committed = deferred(), release = deferred(), originalCreate = storage.create;
+    storage.create = async (...args) => { const saved = await originalCreate(...args); committed.resolve(); await release.promise; return saved; };
+    const id = 'canceled-creation';
+    try {
+        const creation = manager.createProtected({ id, credentialID: 'cred-a', prfInput: prfInputA, prfOutput: prfA });
+        const canceled = assert.rejects(creation, /activation was canceled/);
+        await committed.promise;
+        assert.equal(manager.lock(id), true);
+        release.resolve(); await canceled;
+        assert.equal(manager.status({ id }).locked, true);
+        assert.ok(storage.records.get(id));
+        await manager.unlock({ id, credentialID: 'cred-a', prfOutput: prfA });
+        assert.equal(manager.status({ id }).locked, false);
+    } finally { release.resolve(); manager.close(); }
+});
