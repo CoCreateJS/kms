@@ -140,7 +140,7 @@ export function init(server) {
     }
 
     async function authorize(input, action) {
-        if (!input.userId && !input.apikey) return input;
+        if (!input.userId && !input.apiKey) return input;
         Object.assign(input, context(input), {
             api: 'kms', execute: `kms.${action}`, key: input.uuid ?? input.identifier
         });
@@ -416,7 +416,7 @@ export function init(server) {
         const delay = input.delay ?? latest.rotation?.delay ?? DEFAULT_ROTATION_DELAY;
         if (!Number.isFinite(delay) || delay < 0) throw error('delay must be non-negative milliseconds.');
         const candidate = {
-            ...context(input), userId: input.userId, apikey: input.apikey,
+            ...context(input), userId: input.userId, apiKey: input.apiKey,
             identifier: latest.identifier, purpose: latest.purpose, algorithm: latest.algorithm,
             name: latest.name, description: latest.description, tags: latest.tags,
             dkim: latest.dkim,
@@ -455,7 +455,7 @@ export function init(server) {
     }
 
     function mark(input, action, field, value) {
-        return update({ ...context(input), uuid: input.uuid, userId: input.userId, apikey: input.apikey,
+        return update({ ...context(input), uuid: input.uuid, userId: input.userId, apiKey: input.apiKey,
             [internal]: { action, fields: { [field]: value, status: field === 'key' ? 'destroyed' : field } }
         });
     }
@@ -543,7 +543,7 @@ export function init(server) {
         setExpiration(input) {
             if (!Object.hasOwn(input, 'expires')) throw error('expires is required.');
             return update({ ...context(input), uuid: input.uuid, userId: input.userId,
-                apikey: input.apikey, expires: input.expires, [internal]: { action: 'setExpiration' } });
+                apiKey: input.apiKey, expires: input.expires, [internal]: { action: 'setExpiration' } });
         },
         destroy(input) {
             if (!input.uuid || input.confirm !== input.uuid || input.dependenciesCleared !== true)
