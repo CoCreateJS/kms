@@ -1,27 +1,24 @@
 import crypto from "node:crypto";
 import { Buffer } from "node:buffer";
+import { isIP } from "node:net";
+import { domainToASCII } from "node:url";
 
-/**
- * Packs a single ASN.1 tag and length wrapper around content bytes.
- * @param {number} tag - ASN.1 tag identifier byte
- * @param {Buffer} content - Raw content payload buffer
- * @returns {Buffer} DER-encoded tag-length-value structure
- */
-function derTag(tag, content) {
-    let lenBytes;
-    const len = content.length;
+export function derLength(len) {
+    if (!Number.isSafeInteger(len) || len < 0) throw new RangeError("DER length must be a non-negative safe integer");
+    if (len < 128) return Buffer.from([len]);
+    const octets = [];
+    for (let value = len; value > 0; value = Math.floor(value / 256))
+        octets.unshift(value % 256);
+    return Buffer.from([0x80 + octets.length, ...octets]);
+}
 
-    if (len < 128) {
-        lenBytes = Buffer.from([len]);
-    } else if (len < 256) {
-        lenBytes = Buffer.from([0x81, len]);
-    } else if (len < 65536) {
-        lenBytes = Buffer.from([0x82, (len >> 8) & 0xff, len & 0xff]);
-    } else {
-        lenBytes = Buffer.from([0x83, (len >> 16) & 0xff, (len >> 8) & 0xff, len & 0xff]);
+export function derTag(tag, content) {
+    // This helper accepts single-octet tags. DER has no end-of-contents marker.
+    if (!Number.isInteger(tag) || tag < 1 || tag > 255 || (tag & 0x1f) === 0x1f || tag === 0x20) {
+        throw new RangeError("Unsupported DER tag");
     }
-
-    return Buffer.concat([Buffer.from([tag]), lenBytes, content]);
+    if (!Buffer.isBuffer(content)) throw new TypeError("DER content must be a Buffer");
+    return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
 }
 
 /**
@@ -33,35 +30,116 @@ function derSequence(items) {
     return derTag(0x30, Buffer.concat(items));
 }
 
-/**
- * Packs an array of ASN.1 DER elements into a DER Set (0x31).
- * @param {Buffer[]} items - Array of DER-encoded element buffers
- * @returns {Buffer} DER Set buffer
- */
-function derSet(items) {
-    return derTag(0x31, Buffer.concat(items));
+export function derSetOf(items, tag = 0x31) {
+    return derTag(tag, Buffer.concat([...items].sort(Buffer.compare)));
 }
 
-/**
- * Encodes a dot-separated Object Identifier (OID) string into DER format.
- * @param {string} oidString - Dot-separated OID string (e.g. "2.5.4.3")
- * @returns {Buffer} DER OID buffer
- */
-function derOID(oidString) {
-    const parts = oidString.split(".").map(Number);
-    const bytes = [parts[0] * 40 + parts[1]];
-
-    for (let i = 2; i < parts.length; i++) {
-        let val = parts[i];
-        const stack = [];
-        stack.push(val & 0x7f);
-        while ((val >>= 7) > 0) {
-            stack.push((val & 0x7f) | 0x80);
-        }
-        bytes.push(...stack.reverse());
+export function derOID(oid) {
+    if (typeof oid !== "string" || !/^[0-2](?:\.(?:0|[1-9][0-9]*))+$/.test(oid) || oid.trim() !== oid) {
+        throw new TypeError("Invalid object identifier");
     }
+    const [first, second, ...rest] = oid.split(".").map(BigInt);
+    if (first < 2n && second > 39n) throw new RangeError("Invalid second OID component");
 
+    const bytes = [];
+    for (let value of [first * 40n + second, ...rest]) {
+        const octets = [Number(value & 127n)];
+        while ((value >>= 7n) > 0n) octets.push(Number(value & 127n) | 128);
+        for (let i = octets.length - 1; i >= 0; i--) bytes.push(octets[i]);
+    }
     return derTag(0x06, Buffer.from(bytes));
+}
+
+function normalizeCertificateIdentity(identity) {
+    if (typeof identity !== "string") throw new TypeError("Expected a DNS name or IP address");
+    const host = identity.trim();
+    const ip = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+    if (isIP(ip) === 6 && !ip.includes("%")) return new URL(`http://[${ip}]`).hostname.slice(1, -1);
+    if (isIP(host) === 4) return host;
+
+    const wildcard = host.startsWith("*.") ? "*." : "";
+    const name = host.slice(wildcard.length);
+    if (!/^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu.test(name)) throw new TypeError("Invalid certificate identity");
+    // The suffix keeps the URL IDNA converter from interpreting numeric DNS labels as IPv4.
+    const ascii = domainToASCII(`${name.replace(/[.\u3002\uff0e\uff61]$/, "")}.example`);
+    const dns = ascii.slice(0, -".example".length);
+    if (!ascii.endsWith(".example") || !dns || wildcard.length + dns.length > 253 ||
+        !dns.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
+        (wildcard && isIP(dns)) || (!wildcard && /^[0-9.]+$/.test(dns) && !isIP(dns))) {
+        throw new TypeError("Invalid certificate identity");
+    }
+    return wildcard + dns;
+}
+
+function derGeneralName(identity) {
+    const family = isIP(identity);
+    if (family === 4) return derTag(0x87, Buffer.from(identity.split(".").map(Number)));
+    if (family === 6) {
+        const [head, tail] = identity.split("::");
+        const left = head ? head.split(":") : [];
+        const right = tail ? tail.split(":") : [];
+        const words = tail === undefined ? left : [...left, ...Array(8 - left.length - right.length).fill("0"), ...right];
+        return derTag(0x87, Buffer.from(words.map(word => word.padStart(4, "0")).join(""), "hex"));
+    }
+    return derTag(0x82, Buffer.from(identity, "ascii"));
+}
+
+function derExtension(oid, value, critical = false) {
+    return derSequence([derOID(oid), ...(critical ? [derTag(0x01, Buffer.from([0xff]))] : []), derTag(0x04, value)]);
+}
+
+function certificateNames(identities, fallbackCN) {
+    if (!Array.isArray(identities) || !identities.length) throw new TypeError("At least one certificate identity is required");
+    const names = Array.from(identities, normalizeCertificateIdentity);
+    const cn = names[0].length <= 64 ? names[0] : fallbackCN;
+    const subject = derSequence(cn ? [
+        derSetOf([derSequence([derOID("2.5.4.3"), derTag(0x0c, Buffer.from(cn))])])
+    ] : []);
+    const san = derExtension("2.5.29.17", derSequence(names.map(derGeneralName)), !cn);
+    return { subject, san };
+}
+
+function certificateSigningKey(input) {
+    const key = input instanceof crypto.KeyObject ? input : crypto.createPrivateKey(input);
+    if (key.type !== "private") throw new TypeError("A private signing key is required");
+    const rsa = key.asymmetricKeyType === "rsa";
+    if (!rsa && key.asymmetricKeyType !== "ec") {
+        throw new TypeError("Certificate signing requires an RSA or EC private key");
+    }
+    const algorithm = derSequence(rsa
+        ? [derOID("1.2.840.113549.1.1.11"), derTag(0x05, Buffer.alloc(0))]
+        : [derOID("1.2.840.10045.4.3.2")]);
+    const spki = crypto.createPublicKey(key).export({ type: "spki", format: "der" });
+    return { key, rsa, algorithm, spki };
+}
+
+function derBitString(bytes, unusedBits = 0) {
+    return derTag(0x03, Buffer.concat([Buffer.from([unusedBits]), bytes]));
+}
+
+function signedSequence(body, { key, algorithm }) {
+    return derSequence([body, algorithm, derBitString(crypto.sign("sha256", body, key))]);
+}
+
+function derTime(date) {
+    if (!(date instanceof Date) || !Number.isFinite(date.getTime()) ||
+        date.getUTCFullYear() < 1 || date.getUTCFullYear() > 9999) {
+        throw new RangeError("Invalid certificate validity date");
+    }
+    const year = date.getUTCFullYear();
+    const utc = year >= 1950 && year < 2050;
+    const time = date.toISOString().slice(utc ? 2 : 0, 19).replace(/[-:T]/g, "");
+    return derTag(utc ? 0x17 : 0x18, Buffer.from(time + "Z"));
+}
+
+function derSerialNumber() {
+    let serial;
+    do {
+        serial = crypto.randomBytes(20);
+        serial[0] &= 0x7f;
+        while (serial.length > 1 && serial[0] === 0 && serial[1] < 0x80) serial = serial.subarray(1);
+    } while (serial.length === 1 && serial[0] === 0);
+    return derTag(0x02, serial);
 }
 
 /**
@@ -485,70 +563,57 @@ export class KMS {
      * @returns {string} Base64URL-encoded DER CSR
      */
     static createCSR(privateKeyInput, domains) {
-        if (!domains || domains.length === 0) {
-            throw new Error("[KMS] At least one domain is required to generate a CSR");
-        }
-
-        const privateKey = typeof privateKeyInput === "string"
-            ? crypto.createPrivateKey(privateKeyInput)
-            : privateKeyInput;
-
-        const primaryDomain = domains[0];
-        const pubKeyDetails = crypto.createPublicKey(privateKey);
-        const spkiDer = pubKeyDetails.export({ type: "spki", format: "der" });
-
-        // Subject Attribute: Common Name (CN = primaryDomain)
-        const subject = derSequence([
-            derSet([
-                derSequence([
-                    derOID("2.5.4.3"), // CommonName OID
-                    derTag(0x0c, Buffer.from(primaryDomain, "utf8")) // UTF8String
-                ])
-            ])
+        const { subject, san } = certificateNames(domains);
+        const signing = certificateSigningKey(privateKeyInput);
+        const extensionRequest = derSequence([
+            derOID("1.2.840.113549.1.9.14"),
+            derSetOf([derSequence([san])])
         ]);
-
-        // Extension Request: Subject Alternative Names (SAN)
-        const sanEntries = domains.map(domain => derTag(0x82, Buffer.from(domain, "utf8"))); // Context primitive [2] dNSName
-        const sanExtension = derSequence([
-            derOID("2.5.29.17"), // subjectAltName OID
-            derTag(0x04, derSequence(sanEntries)) // OCTET STRING containing SAN Sequence
-        ]);
-
-        const extensionsSequence = derSequence([sanExtension]);
-        const attributeExtensionReq = derTag(0xa0, derSequence([
-            derOID("1.2.840.113549.1.9.14"), // extensionRequest OID
-            derSet([extensionsSequence])
-        ]));
-
-        // CertificationRequestInfo structure
-        const certReqInfo = derSequence([
-            derTag(0x02, Buffer.from([0x00])), // Version 0
+        const request = derSequence([
+            derTag(0x02, Buffer.from([0])),
             subject,
-            spkiDer,
-            attributeExtensionReq
+            signing.spki,
+            derSetOf([extensionRequest], 0xa0)
         ]);
+        return signedSequence(request, signing).toString("base64url");
+    }
 
-        // Sign CertificationRequestInfo with Domain Private Key
-        const signer = crypto.createSign("SHA256");
-        signer.update(certReqInfo);
-        const signature = signer.sign(privateKey);
+    static normalizeCertificateIdentity(identity) {
+        return normalizeCertificateIdentity(identity);
+    }
 
-        // Signature Algorithm OID (sha256WithRSAEncryption or ecdsa-with-SHA256)
-        const isEC = privateKey.asymmetricKeyType === "ec";
-        const sigAlgOid = isEC ? "1.2.840.10045.4.3.2" : "1.2.840.113549.1.1.11";
-        const sigAlgorithm = derSequence([
-            derOID(sigAlgOid),
-            isEC ? Buffer.alloc(0) : derTag(0x05, Buffer.alloc(0)) // NULL parameters for RSA
+    /**
+     * Creates a self-signed TLS server certificate in PEM format using an RSA or EC key.
+     * Validity dates are UTC Date objects, encoded at whole-second precision.
+     */
+    static createSelfSignedCertificate(privateKeyInput, identities, {
+        notBefore = new Date(),
+        notAfter = new Date(notBefore.getTime() + 365 * 24 * 60 * 60 * 1000)
+    } = {}) {
+        const { subject, san } = certificateNames(identities, "TLS certificate");
+        const signing = certificateSigningKey(privateKeyInput);
+        const validity = derSequence([derTime(notBefore), derTime(notAfter)]);
+        if (Math.floor(notAfter.getTime() / 1000) <= Math.floor(notBefore.getTime() / 1000)) {
+            throw new RangeError("Certificate expiration must follow its start time");
+        }
+        const extensions = derSequence([
+            derExtension("2.5.29.19", derSequence([]), true), // Basic Constraints, CA defaults to false
+            derExtension("2.5.29.15", derBitString(Buffer.from([signing.rsa ? 0xa0 : 0x80]), signing.rsa ? 5 : 7), true),
+            derExtension("2.5.29.37", derSequence([derOID("1.3.6.1.5.5.7.3.1")])), // serverAuth
+            san
         ]);
-
-        // PKCS#10 CertificationRequest Sequence
-        const csrDer = derSequence([
-            certReqInfo,
-            sigAlgorithm,
-            derTag(0x03, Buffer.concat([Buffer.from([0x00]), signature])) // BIT STRING
+        const body = derSequence([
+            derTag(0xa0, derTag(0x02, Buffer.from([2]))),
+            derSerialNumber(),
+            signing.algorithm,
+            subject,
+            validity,
+            subject,
+            signing.spki,
+            derTag(0xa3, extensions)
         ]);
-
-        return this.base64urlEncode(csrDer);
+        const pem = signedSequence(body, signing).toString("base64").match(/.{1,64}/g).join("\n");
+        return `-----BEGIN CERTIFICATE-----\n${pem}\n-----END CERTIFICATE-----\n`;
     }
 
     /**
@@ -907,6 +972,7 @@ export const {
     encrypt,
     decrypt,
     createCSR,
+    createSelfSignedCertificate,
     readCertificateExpiry,
     parsePrivateKey,
     exportJwk,

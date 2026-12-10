@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import {
     algorithms, encode, decode, clientData, authenticatorData,
@@ -21,17 +22,19 @@ const validRP = rp => {
     if (!rp || typeof rp.rpID !== 'string' || !rp.rpID || typeof rp.rpName !== 'string' || !rp.rpName ||
         !(typeof rp.expectedOrigin === 'string' || (Array.isArray(rp.expectedOrigin) && rp.expectedOrigin.length > 0)))
         throw fail('resolveRP() must return rpID, rpName, and expectedOrigin.');
-    if (rp.rpID.includes('://') || rp.rpID.includes('/')) throw fail('rpID must be a domain name, not a URL.');
+    const domainLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+    if (rp.rpID.length > 253 || isIP(rp.rpID) || !rp.rpID.split('.').every(label => domainLabel.test(label)))
+        throw fail('rpID must be a domain name in canonical ASCII form.');
     const origins = Array.isArray(rp.expectedOrigin) ? rp.expectedOrigin : [rp.expectedOrigin];
     for (const origin of origins) {
         let url;
         try { url = new URL(origin); } catch { throw fail('expectedOrigin values must be valid origins.'); }
-        if (url.origin !== origin || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))))
+        if (url.origin !== origin || (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === 'localhost')))
             throw fail('expectedOrigin must be an HTTPS origin (HTTP localhost is allowed for development).');
         if (url.hostname !== rp.rpID && !url.hostname.endsWith(`.${rp.rpID}`))
             throw fail('expectedOrigin must belong to rpID.');
     }
-    return rp;
+    return { ...rp, expectedOrigin: Array.isArray(rp.expectedOrigin) ? [...origins] : rp.expectedOrigin };
 };
 
 function descriptors(values) {
@@ -77,12 +80,13 @@ export function createWebAuthnServer({ resolveRP, challengeStore, timeout = 60_0
         if (typeof challenge !== 'string' || !challenge) throw fail('The ceremony challenge is required.');
         const scope = tenantScope(context);
         // This operation must atomically delete/claim one unexpired challenge.
-        const entry = await challengeStore.consume({ ceremony, challenge, scope, challengeContext: challengeContext ?? null, now: now() });
+        const userId = userScope(context);
+        const entry = await challengeStore.consume({ ceremony, challenge, scope, userId, challengeContext: challengeContext ?? null, now: now() });
         if (!entry) throw fail('The challenge is missing, expired, already used, or belongs to another tenant.');
         if (entry.ceremony !== ceremony || entry.challenge !== challenge ||
             entry.scope?.organizationId !== scope.organizationId || entry.scope?.host?.toLowerCase() !== scope.host)
             throw fail('Challenge storage returned a mismatched ceremony or tenant scope.');
-        if (!Object.hasOwn(entry, 'userId') || entry.userId !== userScope(context))
+        if (!Object.hasOwn(entry, 'userId') || entry.userId !== userId)
             throw fail('Challenge user does not match this ceremony request.');
         if (!sameContext(entry.challengeContext, challengeContext))
             throw fail('Challenge purpose does not match this ceremony request.');
@@ -130,7 +134,7 @@ export function createWebAuthnServer({ resolveRP, challengeStore, timeout = 60_0
             aaguid: data.aaguid,
             credentialType: 'public-key',
             credential: { id: data.credentialID, publicKey: data.publicKey, counter: data.counter, transports: response.response.transports,
-                userID: entry.userID, credentialDeviceType: data.credentialDeviceType },
+                userID: entry.userID, rpID: entry.rpID, credentialDeviceType: data.credentialDeviceType },
             attestationObject: data.attestationObject,
             userVerified: true,
             credentialDeviceType: data.credentialDeviceType,
@@ -160,16 +164,17 @@ export function createWebAuthnServer({ resolveRP, challengeStore, timeout = 60_0
             !Number.isSafeInteger(credential.counter) || credential.counter < 0 || credential.counter > 0xffffffff)
             throw fail('A stored credential with id, publicKey bytes, and counter is required.');
         if (!Array.isArray(entry.credentialIDs)) throw fail('Challenge storage did not preserve the authentication policy.');
+        if (credential.rpID !== undefined && credential.rpID !== entry.rpID)
+            throw fail('Stored credential belongs to a different RP ID.');
         const client = clientData(response, 'webauthn.get', challenge, entry.expectedOrigin);
         if (response.id !== credential.id || (entry.credentialIDs?.length && !entry.credentialIDs.includes(response.id)))
             throw fail('Authentication credential does not match the stored or allowed credential.');
-        // For a user-bound ceremony the host can supply the registered user handle.
         const userHandle = response.response.userHandle;
-        if (!entry.credentialIDs.length && entry.userId == null && (userHandle == null || credential.userID === undefined))
+        if (entry.userId == null && (userHandle == null || credential.userID == null))
             throw fail('Discoverable authentication requires the registered user handle and a matching response userHandle.');
         if (userHandle != null) {
-            decode(userHandle, 'user handle');
-            if (credential.userID !== undefined && userHandle !== (typeof credential.userID === 'string' ? credential.userID : encode(credential.userID)))
+            if (decode(userHandle, 'user handle').length > 64 || credential.userID == null ||
+                userHandle !== (typeof credential.userID === 'string' ? credential.userID : encode(credential.userID)))
                 throw fail('Authentication user handle does not match.');
         }
         const authBytes = decode(response.response.authenticatorData, 'authenticatorData');

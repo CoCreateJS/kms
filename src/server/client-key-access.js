@@ -108,7 +108,8 @@ export function createClientKeyAccessServer({ webauthn, credentials, keys, autho
                 counter: expectedCounter,
                 transports: credential.transports,
                 credentialDeviceType: credential.credentialDeviceType,
-                userID: credential.userID
+                userID: credential.userID,
+                rpID: credential.rpID
             }
         });
         if (verified?.userVerified !== true) throw fail('The assertion did not verify the user.');

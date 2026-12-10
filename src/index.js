@@ -1,6 +1,6 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createPublicKey, randomBytes, randomUUID, sign as cryptoSign } from 'node:crypto';
 import { kms as securityHelpers } from './node-kms.js';
-import { encryptWebPush } from './server/web-push.js';
+import { encryptWebPush, validateWebPushPayload } from './server/web-push.js';
 
 const TYPE = 'cryptographic';
 const SUPPORTED_TYPES = ['cryptographic', 'key'];
@@ -12,8 +12,12 @@ const MAX_TIMER_DELAY = 2_147_000_000;
 const instances = new WeakMap();
 const KEY_ARRAY = 'keys';
 const ENCRYPTION_PURPOSE = 'envelope-encryption';
+const DKIM_ALGORITHMS = ['rsa-sha256', 'ed25519-sha256'];
+const domainName = value => typeof value === 'string' && value.length <= 253 && value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+const selectorName = value => typeof value === 'string' && value.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(value);
 const security = Object.freeze(Object.fromEntries(
-    [...Object.entries(securityHelpers).filter(([name, helper]) => name !== 'KMS' && typeof helper === 'function'), ['encryptWebPush', encryptWebPush]]
+    Object.entries({ ...securityHelpers, encryptWebPush, validateWebPushPayload })
+        .filter(([name, helper]) => name !== 'KMS' && typeof helper === 'function')
 ));
 
 const error = message => new Error(`[CoCreateKMS] ${message}`);
@@ -55,6 +59,15 @@ function metadata(record) {
     const { key, ...result } = record;
     if (key?.publicKey) result.key = { publicKey: key.publicKey };
     return { ...result, status: lifecycle(record) };
+}
+
+function dkimPublicRecord(record) {
+    if (!record?.key?.publicKey || !DKIM_ALGORITHMS.includes(record.algorithm)) throw error('A managed DKIM key is required.');
+    const der = createPublicKey(record.key.publicKey).export({ type: 'spki', format: 'der' });
+    const key = record.algorithm === 'ed25519-sha256' ? der.subarray(-32) : der;
+    return { uuid: record.uuid, version: record.version, algorithm: record.algorithm,
+        domain: record.dkim.domain, selector: record.dkim.selector,
+        record: `v=DKIM1; k=${record.algorithm === 'rsa-sha256' ? 'rsa' : 'ed25519'}; p=${key.toString('base64')}` };
 }
 
 function normalize(value) {
@@ -141,7 +154,7 @@ export function init(server) {
     function isManaged(record) {
         return SUPPORTED_TYPES.includes(record.type) &&
             (record.algorithm === ALGORITHM || record.type === TYPE &&
-                ['ES256', 'ECDSA-P256'].includes(record.algorithm));
+                ['ES256', 'ECDSA-P256', ...DKIM_ALGORITHMS].includes(record.algorithm));
     }
 
     async function query(input, query) {
@@ -288,7 +301,7 @@ export function init(server) {
 
     async function create(input) {
         const scope = context(input);
-        const { identifier, algorithm = ALGORITHM, type = TYPE } = input;
+        const { identifier, algorithm = ALGORITHM, type = TYPE, dkim } = input;
         const version = input[internal]?.version ?? 1;
         const root = input[internal]?.root;
         // New named lineages and each rotation candidate have a common UUID across workers.
@@ -308,6 +321,7 @@ export function init(server) {
             ...Object.fromEntries(['name', 'description', 'tags'].filter(field => input[field] != null)
                 .map(field => [field, input[field]])),
             ...(Object.keys(rotation).length && { rotation }),
+            ...(dkim && { dkim: { domain: dkim.domain.toLowerCase(), selector: dkim.selector } }),
             ...(activates && { activates }),
             ...(input.expires != null && { expires: date(input.expires) })
         };
@@ -322,7 +336,13 @@ export function init(server) {
                 throw error('Key verification did not verify the requested version.');
             record.verification = { required: true, status: 'verified' };
         }
-        if (algorithm === ALGORITHM) record.key = randomBytes(KEY_BYTES).toString('base64url');
+        if (DKIM_ALGORITHMS.includes(algorithm)) {
+            if (purpose !== 'dkim' || !domainName(dkim?.domain) || !selectorName(dkim?.selector))
+                throw error('DKIM keys require purpose "dkim", a valid domain, and a selector.');
+            record.key = security.generateKeyPair(algorithm === 'rsa-sha256' ? 'rsa' : 'ed25519',
+                algorithm === 'rsa-sha256' ? { modulusLength: 2048 } : undefined);
+        } else if (dkim !== undefined) throw error('DKIM metadata requires a DKIM signing algorithm.');
+        else if (algorithm === ALGORITHM) record.key = randomBytes(KEY_BYTES).toString('base64url');
         else if (algorithm === 'ES256') record.key = security.generateVapidKeys();
         else throw error(`Unsupported key algorithm: ${algorithm}`);
         const [saved] = await crud(input, 'create', { object: record });
@@ -399,6 +419,7 @@ export function init(server) {
             ...context(input), userId: input.userId, apikey: input.apikey,
             identifier: latest.identifier, purpose: latest.purpose, algorithm: latest.algorithm,
             name: latest.name, description: latest.description, tags: latest.tags,
+            dkim: latest.dkim,
             rotation: latest.rotation, expires: latest.expires,
             activates: delay ? Date.now() + delay : undefined, verify: input.verify,
             [internal]: { root, version }
@@ -411,6 +432,26 @@ export function init(server) {
             if (!winner) throw cause;
             return winner;
         }
+    }
+
+    async function signDkim(input = {}) {
+        if (!DKIM_ALGORITHMS.includes(input.algorithm) || !Buffer.isBuffer(input.data) ||
+            !domainName(input.domain) || !selectorName(input.selector)) throw error('Invalid DKIM signing request.');
+        input = await authorize({ ...input, key: input.uuid ?? input.identifier }, 'signDkim');
+        const record = await read({ ...input, material: true, algorithm: input.algorithm,
+            [internal]: { secret: true, current: true } });
+        if (!record || record.purpose !== 'dkim' || record.algorithm !== input.algorithm ||
+            record.dkim?.domain !== input.domain.toLowerCase() || record.dkim?.selector !== input.selector)
+            throw error('DKIM key scope or algorithm does not match the signing request.');
+        return cryptoSign(input.algorithm === 'rsa-sha256' ? 'RSA-SHA256' : null, input.data, record.key.privateKey);
+    }
+
+    async function readDkimPublicKey(input = {}) {
+        if (!domainName(input.domain) || !selectorName(input.selector)) throw error('Invalid DKIM key scope.');
+        const record = await read({ ...input, material: false, purpose: 'dkim' });
+        if (!record || record.dkim?.domain !== input.domain.toLowerCase() || record.dkim?.selector !== input.selector)
+            return null;
+        return dkimPublicRecord(record);
     }
 
     function mark(input, action, field, value) {
@@ -496,7 +537,7 @@ export function init(server) {
     }
 
     const api = {
-        security, create, read, update, rotate, encrypt, decrypt,
+        security, create, read, update, rotate, encrypt, decrypt, signDkim, readDkimPublicKey,
         delete: input => mark(input, 'delete', 'deleted', input.userId ?? input.by ?? 'system'),
         revoke: input => mark(input, 'revoke', 'revoked', input.userId ?? input.by ?? 'system'),
         setExpiration(input) {

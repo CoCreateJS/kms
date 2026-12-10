@@ -282,3 +282,103 @@ test('discoverable authentication requires a verifiable registered user handle',
     await assert.rejects(() => server.verifyAuthentication({ ...anonymous, challenge: options.challenge,
         credential: missingMetadata, response: other }), /Discoverable authentication/);
 });
+
+test('scope-aware challenge consumption rejects mismatches without claiming the challenge', async () => {
+    const entries = new Map();
+    const purpose = { action: 'sign-in' };
+    const server = createWebAuthnServer({
+        resolveRP: () => ({ rpName: 'test', rpID: 'example.test', expectedOrigin: 'https://app.example.test' }),
+        challengeStore: {
+            issue: entry => entries.set(entry.challenge, entry),
+            consume: ({ challenge, ceremony, scope, userId, challengeContext, now }) => {
+                const entry = entries.get(challenge);
+                if (!entry || entry.ceremony !== ceremony || entry.userId !== userId ||
+                    entry.scope.organizationId !== scope.organizationId || entry.scope.host !== scope.host ||
+                    entry.challengeContext.action !== challengeContext?.action || Date.parse(entry.expiresAt) <= now)
+                    return null;
+                entries.delete(challenge);
+                return entry;
+            }
+        }
+    });
+    const device = authenticator();
+    const { challenge } = await server.authenticationOptions(tenant, { challengeContext: purpose });
+    const input = { ...tenant, challenge, challengeContext: purpose, response: device.response(challenge),
+        credential: { id: device.id, publicKey: device.cose, counter: 0 } };
+    for (const change of [{ userId: 'other' }, { organizationId: 'other' }, { host: 'other.example.test' },
+        { challengeContext: { action: 'other' } }])
+        await assert.rejects(server.verifyAuthentication({ ...input, ...change }), /missing/);
+    await assert.rejects(server.verifyRegistration(input), /missing/);
+    const results = await Promise.allSettled(Array.from({ length: 8 }, () => server.verifyAuthentication(input)));
+    assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 1);
+    assert.equal(entries.size, 0);
+});
+
+test('authentication validates stored RP and user handle even when an allowlist is supplied', async () => {
+    const { server } = harness(), device = authenticator();
+    for (const [context, handle, metadata, reason] of [
+        [{ ...tenant, userId: undefined }, null, { userID: 'AQ' }, /Discoverable/],
+        [tenant, 'AQ', {}, /user handle/],
+        [tenant, 'AQ', { userID: 'AQ', rpID: 'other.example.test' }, /different RP ID/]
+    ]) {
+        const { challenge } = await server.authenticationOptions(context, { allowCredentials: [{ id: device.id }] });
+        const response = device.response(challenge);
+        response.response.userHandle = handle;
+        const credential = { id: device.id, publicKey: device.cose, counter: 0, ...metadata };
+        await assert.rejects(server.verifyAuthentication({ ...context, challenge, response, credential }), reason);
+    }
+});
+
+test('CBOR enforces new COSE key encoding and validates extension boundaries', async () => {
+    const device = authenticator();
+    const { server } = harness();
+    for (const [key, reason] of [
+        [concat([0xb8, 5], device.cose.subarray(1)), /Non-minimal/],
+        [cbor(new Map([...device.fields].reverse())), /canonical order/],
+        [cbor(new Map([...device.fields, [2, new Uint8Array([1])]])), /required labels/]
+    ]) {
+        const { challenge } = await server.registrationOptions(tenant, { userName: 'test' });
+        const response = device.response(challenge, { registration: true, key });
+        await assert.rejects(server.verifyRegistration({ ...tenant, challenge, response }), reason);
+    }
+    for (const [extensions, reason] of [
+        [[0xa1, 1, 0], /identifiers must be text/],
+        [[0xa1, 0x61, 0xff, 0], /utf-8/i],
+        [[0xa1, 0x61, 0x78, 0x3b, 0, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], /integer is too large/]
+    ]) {
+        const { challenge } = await server.authenticationOptions(tenant);
+        const response = device.response(challenge, { flags: 133, extensions: Uint8Array.from(extensions) });
+        const credential = { id: device.id, publicKey: device.cose, counter: 0 };
+        await assert.rejects(server.verifyAuthentication({ ...tenant, challenge, response, credential }), reason);
+    }
+});
+
+test('imports the WebAuthn Level 3 published ES256 COSE key', async () => {
+    const { credentialKey } = await import('../src/server/webauthn-protocol.js');
+    const bytes = Buffer.from(
+        'a501020326200121582065eda5a12577c2bae829437fe338701a10aaa375e1bb5b5de108de439c08551d' +
+        '2258201e52ed75701163f7f9e40ddf9f341b3dc9ba860af7e0ca7ca7e9eecd0084d19c', 'hex');
+    const { key, alg } = credentialKey(bytes);
+    assert.equal(alg, -7);
+    assert.equal(key.export({ format: 'jwk' }).crv, 'P-256');
+    for (let length = 0; length < bytes.length; length++)
+        assert.throws(() => credentialKey(bytes.subarray(0, length)), /Truncated/);
+});
+
+test('RP configuration uses canonical domain names and exact serialized origins', async () => {
+    const configure = (rpID, expectedOrigin) => createWebAuthnServer({
+        resolveRP: () => ({ rpID, rpName: 'test', expectedOrigin }),
+        challengeStore: { issue() {}, consume() {} }
+    });
+    for (const [rpID, origin] of [
+        ['127.0.0.1', 'http://127.0.0.1'],
+        ['[::1]', 'http://[::1]'],
+        ['example.test', 'https://example.test/'],
+        ['example.test', 'https://evil-example.test'],
+        ['EXAMPLE.test', 'https://example.test'],
+        ['bücher.test', 'https://xn--bcher-kva.test'],
+        ['example.test', 'http://example.test']
+    ]) await assert.rejects(configure(rpID, origin).authenticationOptions(tenant));
+    await configure('localhost', 'http://localhost:8080').authenticationOptions(tenant);
+    await configure('xn--bcher-kva.test', ['https://xn--bcher-kva.test', 'https://shop.xn--bcher-kva.test']).authenticationOptions(tenant);
+});

@@ -3,10 +3,11 @@ import { createHash, createPublicKey, verify, constants, timingSafeEqual } from 
 import { encoding } from '../core/index.js';
 
 const fail = message => new Error(`[CoCreateKMS:WebAuthn] ${message}`);
-const utf8 = new TextDecoder('utf-8', { fatal: true });
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const clientUTF8 = new TextDecoder('utf-8', { fatal: true });
 const maximum = 1024 * 1024;
 export const algorithms = Object.freeze([-7, -257, -8]);
-export const hash = bytes => new Uint8Array(createHash('sha256').update(bytes).digest());
+const hash = bytes => createHash('sha256').update(bytes).digest();
 const equal = (a, b) => a.length === b.length && timingSafeEqual(a, b);
 export const encode = encoding.base64urlEncode;
 export function decode(value, label) {
@@ -19,7 +20,7 @@ export function decode(value, label) {
 // CTAP uses definite-length CBOR. Bound all input, recursion and allocation;
 // reject ambiguous maps, tags, indefinite lengths and trailing bytes. Only the
 // attestation envelope, COSE credential key and authenticator extensions use it.
-function item(bytes, start = 0) {
+function item(bytes, start = 0, canonicalKey = false) {
     if (!(bytes instanceof Uint8Array) || bytes.length > maximum) throw fail('Invalid WebAuthn binary data.');
     let offset = start, nodes = 0;
     const take = size => {
@@ -52,9 +53,14 @@ function item(bytes, start = 0) {
             size = 0;
             for (const byte of take(2 ** (additional - 24))) size = size * 256 + byte;
             if (!Number.isSafeInteger(size)) throw fail('WebAuthn CBOR integer is too large.');
+            if (canonicalKey && size < [24, 256, 65536, 4294967296][additional - 24])
+                throw fail('Non-minimal COSE key encoding.');
         } else throw fail('Indefinite WebAuthn CBOR is unsupported.');
         if (major === 0) return size;
-        if (major === 1) return -1 - size;
+        if (major === 1) {
+            if (size === Number.MAX_SAFE_INTEGER) throw fail('WebAuthn CBOR integer is too large.');
+            return -1 - size;
+        }
         if (major === 2) return take(size);
         if (major === 3) return utf8.decode(take(size));
         if ((major === 4 || major === 5) && size <= 4096) {
@@ -84,14 +90,21 @@ function map(value, label) {
 }
 
 export function credentialKey(bytes) {
-    const cose = map(complete(bytes), 'COSE credential key');
+    return importCredentialKey(map(complete(bytes), 'COSE credential key'));
+}
+
+function importCredentialKey(cose, registration = false) {
     const kty = cose.get(1), alg = cose.get(3);
     const field = (label, length) => {
         const value = cose.get(label);
         if (!(value instanceof Uint8Array) || (length && value.length !== length)) throw fail('Invalid COSE key parameters.');
         return value;
     };
-    if (cose.has(-4) || (kty === 3 && cose.has(-3))) throw fail('A credential must contain only a public key.');
+    if (cose.has(-4) || (kty === 3 && [...cose.keys()].some(label => typeof label === 'number' && label < -2)))
+        throw fail('A credential must contain only a public key.');
+    const labels = kty === 2 ? [1, 3, -1, -2, -3] : [1, 3, -1, -2];
+    if (registration && (cose.size !== labels.length || [...cose.keys()].some((label, index) => label !== labels[index])))
+        throw fail('COSE credential key must contain the required labels in canonical order.');
     let jwk;
     if (kty === 2 && alg === -7 && cose.get(-1) === 1)
         jwk = { kty: 'EC', crv: 'P-256', x: encode(field(-2, 32)), y: encode(field(-3, 32)) };
@@ -118,22 +131,22 @@ export function clientData(response, type, challenge, expectedOrigin) {
         throw fail('Credential ID and rawId do not match.');
     const bytes = decode(response.response?.clientDataJSON, 'clientDataJSON');
     let data;
-    try { data = JSON.parse(utf8.decode(bytes)); } catch { throw fail('Invalid clientDataJSON.'); }
+    try { data = JSON.parse(clientUTF8.decode(bytes)); } catch { throw fail('Invalid clientDataJSON.'); }
     if (data?.type !== type || data.challenge !== challenge) throw fail('Client data ceremony or challenge does not match.');
     const origins = Array.isArray(expectedOrigin) ? expectedOrigin : [expectedOrigin];
     if (!origins.includes(data.origin)) throw fail('Client data origin does not match.');
     // Cross-origin ceremonies require a separate embedding-origin policy.
     if ((data.crossOrigin !== undefined && data.crossOrigin !== false) || data.topOrigin !== undefined)
         throw fail('Cross-origin WebAuthn ceremonies are not allowed.');
-    if (data.tokenBinding !== undefined && (!data.tokenBinding ||
-        !['supported', 'present'].includes(data.tokenBinding.status))) throw fail('Invalid token binding.');
+    if (data.tokenBinding !== undefined && (data.tokenBinding?.status !== 'supported' ||
+        data.tokenBinding.id !== undefined)) throw fail('Token binding is unsupported.');
     return { bytes, origin: data.origin };
 }
 
-export function authenticatorData(bytes, rpID, registration = false) {
+export function authenticatorData(bytes, rpID, registration = false, allowedAlgorithms) {
     if (!(bytes instanceof Uint8Array) || bytes.length < 37 || bytes.length > maximum)
         throw fail('Invalid authenticator data.');
-    if (!equal(bytes.subarray(0, 32), hash(new TextEncoder().encode(rpID)))) throw fail('RP ID hash does not match.');
+    if (!equal(bytes.subarray(0, 32), hash(rpID))) throw fail('RP ID hash does not match.');
     const flags = bytes[32];
     if (!(flags & 1) || !(flags & 4)) throw fail('User presence and verification are required.');
     const backupEligible = !!(flags & 8), credentialBackedUp = !!(flags & 16);
@@ -148,16 +161,19 @@ export function authenticatorData(bytes, rpID, registration = false) {
         if (!length || length > 1023 || 55 + length >= bytes.length) throw fail('Invalid attested credential ID.');
         credentialID = encode(bytes.subarray(55, 55 + length));
         offset = 55 + length;
-        const parsed = item(bytes, offset);
-        map(parsed.value, 'COSE credential key');
+        const parsed = item(bytes, offset, true);
+        const cose = map(parsed.value, 'COSE credential key');
+        if (!allowedAlgorithms?.includes(cose.get(3))) throw fail('Credential algorithm was not offered for this ceremony.');
+        importCredentialKey(cose, true);
         publicKey = bytes.slice(offset, parsed.end);
-        credentialKey(publicKey); // Validate before registering or persisting a key.
         offset = parsed.end;
     }
     let extensions;
     if (flags & 128) {
         const parsed = item(bytes, offset);
         extensions = map(parsed.value, 'authenticator extensions');
+        if ([...extensions.keys()].some(key => typeof key !== 'string'))
+            throw fail('Authenticator extension identifiers must be text.');
         offset = parsed.end;
     }
     if (offset !== bytes.length) throw fail('Unexpected trailing authenticator data.');
@@ -173,10 +189,8 @@ export function registrationData(response, rpID, allowedAlgorithms) {
     // Passkeys use privacy-preserving none attestation. Never silently treat a
     // signed attestation as none or claim certificate/provenance verification.
     if (fmt !== 'none' || statement.size) throw fail('Only none attestation is supported by KMS.');
-    const data = authenticatorData(envelope.get('authData'), rpID, true);
+    const data = authenticatorData(envelope.get('authData'), rpID, true, allowedAlgorithms);
     if (data.credentialID !== response.id) throw fail('Attested credential ID does not match.');
-    const { alg } = credentialKey(data.publicKey);
-    if (!allowedAlgorithms.includes(alg)) throw fail('Credential algorithm was not offered for this ceremony.');
     return { ...data, fmt, attestationObject };
 }
 
