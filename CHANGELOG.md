@@ -1,3 +1,24 @@
+# [3.0.0](https://github.com/CoCreateJS/kms/compare/v2.0.0...v3.0.0) (2026-12-10)
+
+
+* feat(kms)!: verify passkeys natively without dependencies ([29d5694](https://github.com/CoCreateJS/kms/commit/29d56941d79777dfe3880995145aa284cfdf0972))
+
+
+### Bug Fixes
+
+* align database request handling ([18bfe03](https://github.com/CoCreateJS/kms/commit/18bfe031d46c86a0f36a8784496a8aad19b0abce))
+* update dependencies and release automation ([de92059](https://github.com/CoCreateJS/kms/commit/de9205907a6709fd5be3c88e2e5bc12a42bc8c6c))
+
+
+### Features
+
+* **kms:** harden WebAuthn and add DKIM support ([f38199a](https://github.com/CoCreateJS/kms/commit/f38199a72588909acee216e1d673dd04da348659))
+
+
+### BREAKING CHANGES
+
+* Registration requires none attestation and supports ES256, RS256, and Ed25519. Challenge stores must retain ceremony policy and user bindings, and protected-key creation requires atomic storage.
+
 # [2.0.0](https://github.com/CoCreateJS/kms/compare/v1.1.0...v2.0.0) (2026-12-04)
 
 
